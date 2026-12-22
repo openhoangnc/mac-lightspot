@@ -103,6 +103,16 @@ struct TestRunner {
         assertEqual(CalculatorEngine.evaluate("2^10"), CalculatorEngine.evaluate("1024 + 0"), "Power 2^10")
         assertEqual(CalculatorEngine.evaluate("10 % 3"), "1", "Modulo")
 
+        // Scientific notation, both on its own and inside expressions
+        assertEqual(CalculatorEngine.evaluate("4E6"), CalculatorEngine.evaluate("4 * 10^6"), "Standalone exponent")
+        assertEqual(CalculatorEngine.evaluate("1.5e-3"), CalculatorEngine.evaluate("1.5 / 1000"), "Decimal with negative exponent")
+        assertEqual(CalculatorEngine.evaluate("6 / 2E+1"), CalculatorEngine.evaluate("6 / 20"), "Exponent binds to the divisor")
+        assertEqual(CalculatorEngine.evaluate("2e−3 * 1E3"), "2", "Unicode minus and multiple exponents")
+        assertEqual(CalculatorEngine.evaluate("1e-12"), "1e-12", "Small values do not round to zero")
+        assertEqual(CalculatorEngine.evaluate("4E+"), nil, "Incomplete exponent")
+        assertEqual(CalculatorEngine.evaluate("1e2e-3"), nil, "Repeated exponent")
+        assertEqual(CalculatorEngine.evaluate("1e999"), nil, "Exponent overflow")
+
         // Test 2: Calculator Functions & Constants
         assertEqual(CalculatorEngine.evaluate("sqrt(144)"), "12", "sqrt(144)")
         assertEqual(CalculatorEngine.evaluate("sqrt(256)"), "16", "sqrt(256)")
@@ -110,6 +120,8 @@ struct TestRunner {
         assertEqual(CalculatorEngine.evaluate("sin(0)"), "0", "sin(0)")
         assertEqual(CalculatorEngine.evaluate("cos(0)"), "1", "cos(0)")
         assertEqual(CalculatorEngine.evaluate("2pi"), CalculatorEngine.evaluate("2 * pi"), "Implicit multiplication 2pi")
+        assertEqual(CalculatorEngine.evaluate("2e"), CalculatorEngine.evaluate("2 * e"), "Implicit multiplication by Euler's number")
+        assertEqual(CalculatorEngine.evaluate("2e^3"), CalculatorEngine.evaluate("2 * e^3"), "Power of Euler's number")
 
         // Test 3: Calculator Error & Malformed Input Handling
         assertEqual(CalculatorEngine.evaluate("2 / 0"), nil, "Division by zero returns nil")

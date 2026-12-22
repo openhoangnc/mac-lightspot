@@ -63,15 +63,15 @@ public final class CalculatorEngine: Sendable {
         }
 
         // Tokenize the input string
-        guard let rawTokens = Tokenizer.tokenize(clean), !rawTokens.isEmpty else {
+        guard let (rawTokens, hasExponent) = Tokenizer.tokenize(clean), !rawTokens.isEmpty else {
             return nil
         }
 
         // Insert implicit multiplication where appropriate (e.g., 2pi -> 2 * pi, 2(3) -> 2 * 3)
         let tokens = insertImplicitMultiplication(rawTokens)
 
-        // If the expression is only a single literal number, do not treat as a math expression to evaluate
-        if tokens.count == 1, case .number = tokens[0] {
+        // Expand scientific notation like 4E6, but skip plain numbers like 42.
+        if tokens.count == 1, case .number = tokens[0], !hasExponent {
             return nil
         }
 
@@ -79,6 +79,11 @@ public final class CalculatorEngine: Sendable {
         let parser = Parser(tokens: tokens)
         guard var result = parser.parse() else {
             return nil
+        }
+
+        // Keep small scientific results that the ten-place decimal formatter would round away.
+        if hasExponent && result != 0 && abs(result) < 1e-10 {
+            return String(format: "%.12g", result)
         }
 
         // Clean up floating point representation issues (e.g. -0.0 or near-zero trig residuals)
@@ -165,9 +170,10 @@ private enum MathFunction: String, Equatable {
 // MARK: - Tokenizer
 
 private enum Tokenizer {
-    static func tokenize(_ input: String) -> [Token]? {
+    static func tokenize(_ input: String) -> (tokens: [Token], hasExponent: Bool)? {
         let chars = Array(input)
         var tokens: [Token] = []
+        var hasExponent = false
         var index = 0
 
         while index < chars.count {
@@ -213,25 +219,38 @@ private enum Tokenizer {
                 // Numbers
                 var numStr = ""
                 var hasDecimal = false
+                var inExponent = false
 
                 while index < chars.count {
                     let c = chars[index]
                     if c.isNumber {
                         numStr.append(c)
                         index += 1
-                    } else if c == "." && !hasDecimal {
+                    } else if c == "." && !hasDecimal && !inExponent {
                         hasDecimal = true
                         numStr.append(c)
                         index += 1
-                    } else if c == "," && !hasDecimal && index + 1 < chars.count && chars[index + 1].isNumber {
+                    } else if c == "," && !hasDecimal && !inExponent && index + 1 < chars.count && chars[index + 1].isNumber {
                         // Skip thousand separator comma if between digits
                         index += 1
+                    } else if c == "e" || c == "E" {
+                        // Without adjacent exponent digits, leave e for implicit multiplication (2e).
+                        var digits = index + 1
+                        guard digits < chars.count else { break }
+                        let negative = chars[digits] == "-" || chars[digits] == "−"
+                        if negative || chars[digits] == "+" { digits += 1 }
+                        guard digits < chars.count, chars[digits].isNumber else { break }
+                        guard !inExponent else { return nil }
+                        numStr += negative ? "e-" : "e"
+                        index = digits
+                        inExponent = true
+                        hasExponent = true
                     } else {
                         break
                     }
                 }
 
-                guard let value = Double(numStr) else { return nil }
+                guard let value = Double(numStr), value.isFinite else { return nil }
                 tokens.append(.number(value))
             } else if ch.isLetter || ch == "π" {
                 // Identifiers (functions or constants)
@@ -270,7 +289,7 @@ private enum Tokenizer {
             }
         }
 
-        return tokens
+        return (tokens, hasExponent)
     }
 }
 

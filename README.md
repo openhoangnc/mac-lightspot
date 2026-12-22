@@ -211,7 +211,7 @@ Mac Tweaks frees the space macOS keeps, turns Apple Intelligence off for every a
   - Boot SSD free and total storage
   - Battery percentage and charging status
 - **Smart Math & Relaxed Conversions**: Full recursive-descent math parser supporting units, currencies, and number bases:
-  - Math: `(25 * 4) + sqrt(144)`, `2^16`, `log(1000)`
+  - Math: `(25 * 4) + sqrt(144)`, `2^16`, `log(1000)`, `4E6`, `1.5e-3`
   - Units: `100km in mi`, `72F in C`, `16GB in MB`
   - Currency: `$100 in EUR`, `50 GBP in USD`
   - Number bases: `0xFF in dec`, `255 in hex`, `0b1010 in dec`

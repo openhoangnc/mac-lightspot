@@ -211,7 +211,7 @@ Mac Tweaks libera el espacio que macOS guarda, desactiva Apple Intelligence para
   - Almacenamiento libre y total del SSD de arranque
   - Porcentaje de batería y estado de carga
 - **Matemáticas Inteligentes y Conversiones Relajadas**: Analizador matemático de descenso recursivo completo que admite unidades, monedas y bases numéricas:
-  - Matemáticas: `(25 * 4) + sqrt(144)`, `2^16`, `log(1000)`
+  - Matemáticas: `(25 * 4) + sqrt(144)`, `2^16`, `log(1000)`, `4E6`, `1.5e-3`
   - Unidades: `100km in mi`, `72F in C`, `16GB in MB`
   - Moneda: `$100 in EUR`, `50 GBP in USD`
   - Bases numéricas: `0xFF in dec`, `255 in hex`, `0b1010 in dec`
