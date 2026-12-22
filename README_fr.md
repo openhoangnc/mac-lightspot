@@ -211,7 +211,7 @@ Mac Tweaks libère l'espace que macOS garde, désactive Apple Intelligence pour 
   - Stockage libre et total du SSD de démarrage
   - Pourcentage de batterie et état de charge
 - **Mathématiques Intelligentes & Conversions Souples** : Analyseur mathématique complet à descente récursive prenant en charge les unités, les devises, et les bases numériques :
-  - Math : `(25 * 4) + sqrt(144)`, `2^16`, `log(1000)`
+  - Math : `(25 * 4) + sqrt(144)`, `2^16`, `log(1000)`, `4E6`, `1.5e-3`
   - Unités : `100km in mi`, `72F in C`, `16GB in MB`
   - Devise : `$100 in EUR`, `50 GBP in USD`
   - Bases numériques : `0xFF in dec`, `255 in hex`, `0b1010 in dec`
