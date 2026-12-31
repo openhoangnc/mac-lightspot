@@ -154,6 +154,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// Every quit comes through here: ⌘Q, the menu, an update, another build taking over, a logout.
+    /// A clean that is running stops first, with no archived Claude session in two halves and its
+    /// log complete. The main thread waits for that, milliseconds, rather than answer
+    /// `.terminateLater`: an update quits from a main-actor task, inside which the main queue
+    /// would never bring the answer.
+    nonisolated func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        CleanDevMacProvider.shared.stopCleaning()
+        return .terminateNow
+    }
+
     private func setup() {
         // Setup standard main menu for text editing shortcuts (Cmd+A, Cmd+C, Cmd+V, Cmd+X, Cmd+Z)
         setupMainMenu()

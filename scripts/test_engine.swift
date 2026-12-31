@@ -82,6 +82,10 @@ struct TestRunner {
         if let flag = arguments.firstIndex(of: "--single-instance-holder"), arguments.count > flag + 3 {
             runSingleInstanceHolder(lockPath: arguments[flag + 1], bundleIdentifier: arguments[flag + 2], build: arguments[flag + 3])
         }
+        // Child mode for testCleanDevMacInterruptedCleans: a clean that is stopped half way.
+        if let flag = arguments.firstIndex(of: "--clean-until-killed"), arguments.count > flag + 1 {
+            runCleanUntilKilled(home: arguments[flag + 1])
+        }
 
         // Whatever happens, this run's own fixture folders go at exit.
         atExit { sweepFixtures() }
@@ -215,6 +219,7 @@ struct TestRunner {
         testCleanDevMacUserFolder()
         testCleanDevMacProvider()
         testCleanDevMacArchivedSessions()
+        testCleanDevMacInterruptedCleans()
         testToolInstallers()
         testMacTweaks()
         testCleanDevMacRepoScan()
@@ -3037,14 +3042,19 @@ struct TestRunner {
         exit(3)
     }
 
+    /// This runner again, in one of its child modes (`main`).
     final class HolderProcess {
         let process = Process()
         private let pipe = Pipe()
         private var output = ""
 
-        init(lockPath: String, bundleIdentifier: String, build: String) {
+        convenience init(lockPath: String, bundleIdentifier: String, build: String) {
+            self.init(arguments: ["--single-instance-holder", lockPath, bundleIdentifier, build])
+        }
+
+        init(arguments: [String]) {
             process.executableURL = Bundle.main.executableURL
-            process.arguments = ["--single-instance-holder", lockPath, bundleIdentifier, build]
+            process.arguments = arguments
             process.standardOutput = pipe
             process.standardError = FileHandle.nullDevice
             try? process.run()
@@ -4272,9 +4282,12 @@ struct TestRunner {
         assertTrue(rotated.count <= CleanDevMacEngine.logKeepBytes + 200, "...and keeps the newest 256 KiB")
         assertTrue(rotatedLines[3].hasPrefix("entry "), "...starting on a whole line")
         assertTrue(rotated.suffix(2000) == big.suffix(2000), "...through the very end")
-        CleanDevMacEngine.appendToLog("first\n", home: home)
-        CleanDevMacEngine.appendToLog("second\n", home: home)
+        let logURL = CleanDevMacEngine.logURL(home: home)
+        CleanDevMacEngine.appendToLog("first\n", url: logURL)
+        assertEqual(CleanDevMacEngine.append(Data("second\n".utf8), to: logURL), Data(), "A log takes all it is given")
         assertEqual(try? String(contentsOfFile: home + "/.cleandevmac/clean.log", encoding: .utf8), "first\nsecond\n", "Runs are appended to ~/.cleandevmac/clean.log")
+        assertEqual(CleanDevMacEngine.append(Data("third".utf8), to: logURL.appendingPathComponent("log")), Data("third".utf8),
+                    "...and what can't be written is given back")
 
         // 8. Running apps, by the names a rule's procs use.
         let me = String(URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent.prefix(31))
@@ -4934,6 +4947,50 @@ struct TestRunner {
         print("✅ CleanDevMacProvider passed all tests!\n")
     }
 
+    // MARK: - What a clean left behind
+
+    /// Every file below a home with what it holds, its mode and its time, every folder with its mode
+    /// and every link with its target, but for the Trash and the log: putting files back must not
+    /// open a folder up.
+    static func homeSnapshot(_ home: String) -> [String: String] {
+        var found: [String: String] = [:]
+        guard let walk = FileManager.default.enumerator(atPath: home) else { return found }
+        for case let name as String in walk {
+            if [".Trash", ".cleandevmac"].contains(name) {
+                walk.skipDescendants()
+                continue
+            }
+            let path = home + "/" + name
+            var info = stat()
+            guard lstat(path, &info) == 0 else { continue }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR: found[name] = "folder \(String(info.st_mode & 0o7777, radix: 8))"
+            case S_IFLNK: found[name] = "link to \((try? FileManager.default.destinationOfSymbolicLink(atPath: path)) ?? "?")"
+            default: found[name] = "file \(String(info.st_mode & 0o7777, radix: 8)) \(info.st_mtimespec.tv_sec) \((try? String(contentsOfFile: path, encoding: .utf8)) ?? "?")"
+            }
+        }
+        return found
+    }
+
+    static func trashItems(_ home: String) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: home + "/.Trash")) ?? []).sorted() }
+
+    static func cleanLog(_ home: String) -> String { (try? String(contentsOfFile: home + "/.cleandevmac/clean.log", encoding: .utf8)) ?? "" }
+
+    /// A way back the log gives, run as written: the first, or the one for a folder that was
+    /// dragged out of the Trash.
+    static func runLoggedUndo(_ home: String, dragged: Bool = false) -> Int32 {
+        let (start, marker) = dragged ? ("  if that says", ", then: ") : ("  to undo", ", with Claude quit: ")
+        guard let line = cleanLog(home).components(separatedBy: "\n").last(where: { $0.hasPrefix(start) }),
+              let command = line.range(of: marker).map({ String(line[$0.upperBound...]) }) else { return -1 }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", command]
+        process.environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
+        guard (try? process.run()) != nil else { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
     // MARK: - Test 37b: Sessions archived in Claude desktop
 
     /// cdm's tests/test_claude_archived.sh, case by case, with its session numbers, then what only
@@ -5182,65 +5239,27 @@ struct TestRunner {
 
         // 3. The clean. Past the scan, 2 is unarchived and 10 resumed; 17 has a transcript that won't move,
         //    in a folder that can't be written to, after one that does.
-        /// Every file below a home with what it holds, its mode and its time, every folder with its mode
-        /// and every link with its target, but for the Trash and the log: putting files back must not
-        /// open a folder up.
-        func snapshot(_ home: String) -> [String: String] {
-            var found: [String: String] = [:]
-            guard let walk = fm.enumerator(atPath: home) else { return found }
-            for case let name as String in walk {
-                if [".Trash", ".cleandevmac"].contains(name) {
-                    walk.skipDescendants()
-                    continue
-                }
-                let path = home + "/" + name
-                var info = stat()
-                guard lstat(path, &info) == 0 else { continue }
-                switch info.st_mode & S_IFMT {
-                case S_IFDIR: found[name] = "folder \(String(info.st_mode & 0o7777, radix: 8))"
-                case S_IFLNK: found[name] = "link to \((try? fm.destinationOfSymbolicLink(atPath: path)) ?? "?")"
-                default: found[name] = "file \(String(info.st_mode & 0o7777, radix: 8)) \(info.st_mtimespec.tv_sec) \((try? String(contentsOfFile: path, encoding: .utf8)) ?? "?")"
-                }
-            }
-            return found
-        }
-        func trash(_ home: String) -> [String] { ((try? fm.contentsOfDirectory(atPath: home + "/.Trash")) ?? []).sorted() }
-        func log(_ home: String) -> String { (try? String(contentsOfFile: home + "/.cleandevmac/clean.log", encoding: .utf8)) ?? "" }
-        /// A way back the log gives, run as written: the first, or the one for a folder that was
-        /// dragged out of the Trash.
-        func undo(_ home: String, dragged: Bool = false) -> Int32 {
-            let (start, marker) = dragged ? ("  if that says", ", then: ") : ("  to undo", ", with Claude quit: ")
-            guard let line = log(home).components(separatedBy: "\n").last(where: { $0.hasPrefix(start) }),
-                  let command = line.range(of: marker).map({ String(line[$0.upperBound...]) }) else { return -1 }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", command]
-            process.environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
-            guard (try? process.run()) != nil else { return -1 }
-            process.waitUntilExit()
-            return process.terminationStatus
-        }
         for folder in [home, home + "/Library", app, claude] { mode(folder, 0o700) }
         session(17); transcript(17)
         let stuck = transcript(17, in: locked)
         mode(locked, 0o500)
         let rules = ruleSet([archivedRule])
-        let untouched = snapshot(home)
+        let untouched = homeSnapshot(home)
         guard let row = provider.scanEntries(rules).entries.first else { return assertTrue(false, "The row is there to clean") }
         assertEqual(row.rule.desc, "7 sessions. D.", "Seven at scan time")
-        assertEqual(snapshot(home), untouched, "A scan changes nothing")
+        assertEqual(homeSnapshot(home), untouched, "A scan changes nothing")
         let refusing = CleanDevMacProvider(environment: environment(home, moving: false)).performClean([row])
         assertEqual(refusing.removedCount, 0, "Without an environment that says how, nothing moves")
-        assertEqual(snapshot(home), untouched, "...and every session is as it was")
+        assertEqual(homeSnapshot(home), untouched, "...and every session is as it was")
 
         session(2, archived: "false")
         write(claude + "/sessions/88.json", #"{"pid":88,"sessionId":"\#(id(10))"}"#)
-        let before = snapshot(home)
+        let before = homeSnapshot(home)
         var reported = 0
         let receipt = provider.performClean([row]) { reported = $0 }
         let moved = whole[0] + whole[2] + whole[4]
-        assertEqual(trash(home).count, 1, "One new folder in the Trash")
-        let folder = trash(home).first ?? ""
+        assertEqual(trashItems(home).count, 1, "One new folder in the Trash")
+        let folder = trashItems(home).first ?? ""
         assertTrue(folder.range(of: #"^Archived Claude sessions 20\d{6}-\d{6}$"#, options: .regularExpression) != nil, "...named by the time: \(folder)")
         for made in ["", "/.claude/projects"] {
             assertEqual((try? fm.attributesOfItem(atPath: home + "/.Trash/" + folder + made))?[.posixPermissions] as? Int, 0o700, "...for this account alone")
@@ -5255,7 +5274,7 @@ struct TestRunner {
         assertTrue(fm.fileExists(atPath: record(2)), "Unarchived since the scan: stays")
         assertTrue(whole[3].allSatisfy { fm.fileExists(atPath: $0) }, "Resumed since the scan: stays, record and all")
         assertTrue((files([17]) + stuck + [record(17)]).allSatisfy { fm.fileExists(atPath: $0) }, "One with a file that won't move stays whole")
-        assertEqual(snapshot(home), before.filter { file in !moved.contains { home + "/" + file.key == $0 || (home + "/" + file.key).hasPrefix($0 + "/") } },
+        assertEqual(homeSnapshot(home), before.filter { file in !moved.contains { home + "/" + file.key == $0 || (home + "/" + file.key).hasPrefix($0 + "/") } },
                     "Nothing else is touched")
         assertEqual(receipt.removedCount, moved.count, "The receipt counts what moved")
         assertEqual(receipt.freedKB, zip(row.paths, row.sizes).filter { moved.contains($0.0) }.reduce(0) { $0 + $1.1 }, "...and its size")
@@ -5268,11 +5287,11 @@ struct TestRunner {
                      "\"Operation not permitted\", drag that folder from the Trash to your home folder in Finder, then: cd ~/\"\(folder)\" && pax -rwk -pe . ~\n",
                      "  failed to trash: ~/.claude/projects/-locked/\(id(17))", "  kept: 1 with a file that would not move\n",
                      "  left alone: 2 that changed since the scan\n"] {
-            assertTrue(log(home).contains(line), "The log says '\(line)'")
+            assertTrue(cleanLog(home).contains(line), "The log says '\(line)'")
         }
-        assertEqual(log(home).components(separatedBy: "trashed: ").count, 2, "...in one line for the lot")
-        assertEqual(undo(home), 0, "The command the log gives runs")
-        assertEqual(snapshot(home), before, "...and puts back exactly what was there, with no folder's mode changed")
+        assertEqual(cleanLog(home).components(separatedBy: "trashed: ").count, 2, "...in one line for the lot")
+        assertEqual(runLoggedUndo(home), 0, "The command the log gives runs")
+        assertEqual(homeSnapshot(home), before, "...and puts back exactly what was there, with no folder's mode changed")
 
         // A file that will not come back either: Claude wrote a new one meanwhile.
         try? fm.removeItem(atPath: home + "/.Trash")
@@ -5287,12 +5306,12 @@ struct TestRunner {
         for path in going {
             assertTrue(!fm.fileExists(atPath: path) && lost.problems.contains("Could not put back ~\(path.dropFirst(home.count)): it is in the Trash"),
                        "The receipt says which file is still in the Trash")
-            assertTrue(log(home).contains("  failed to put back: ~\(path.dropFirst(home.count)) ("), "...and so does the log")
+            assertTrue(cleanLog(home).contains("  failed to put back: ~\(path.dropFirst(home.count)) ("), "...and so does the log")
         }
-        assertEqual(lost.sessionsFolder, trash(home).first, "...and in which folder")
-        assertEqual(log(home).components(separatedBy: "trashed: ").count, 2, "...where no session went")
-        assertEqual(undo(home), 0, "...with the command that puts it back")
-        assertEqual(snapshot(home), before, "...which leaves everything as it was")
+        assertEqual(lost.sessionsFolder, trashItems(home).first, "...and in which folder")
+        assertEqual(cleanLog(home).components(separatedBy: "trashed: ").count, 2, "...where no session went")
+        assertEqual(runLoggedUndo(home), 0, "...with the command that puts it back")
+        assertEqual(homeSnapshot(home), before, "...which leaves everything as it was")
 
         // A session that gained a transcript, or whose project folder now leads elsewhere, since the scan.
         try? fm.removeItem(atPath: home + "/.Trash")
@@ -5315,8 +5334,8 @@ struct TestRunner {
         assertEqual(both.map(\.rule.name), ["Archived", "Trash"], "The Trash's row comes after")
         _ = provider.performClean(both)
         assertTrue(!fm.fileExists(atPath: home + "/.Trash/old"), "With the Trash emptied in the same clean, what was in it is gone")
-        assertEqual(trash(home).count, 1, "...and the sessions are still there to restore")
-        assertTrue(fm.fileExists(atPath: home + "/.Trash/\(trash(home).first ?? "")" + record(2).dropFirst(home.count)), "...with their records")
+        assertEqual(trashItems(home).count, 1, "...and the sessions are still there to restore")
+        assertTrue(fm.fileExists(atPath: home + "/.Trash/\(trashItems(home).first ?? "")" + record(2).dropFirst(home.count)), "...with their records")
 
         // Nothing left to take: no folder in the Trash, and it says why.
         try? fm.removeItem(atPath: home + "/.Trash")
@@ -5340,15 +5359,15 @@ struct TestRunner {
         try? fm.createSymbolicLink(atPath: linkedRecords + "/b", withDestinationPath: "a")
         transcript(1, in: linkedHome + "/.claude/projects/-a")
         transcript(1, in: linkedHome + "/.claude/projects/-b")
-        let linkedBefore = snapshot(linkedHome)
+        let linkedBefore = homeSnapshot(linkedHome)
         let linkedProvider = CleanDevMacProvider(environment: environment(linkedHome))
         let linkedRow = linkedProvider.scanEntries(rules).entries
         assertEqual(linkedRow.first?.rule.desc, "1 session. D.", "A record found by two names counts once")
         let linked = linkedProvider.performClean(linkedRow)
         assertEqual(linked.removedCount, 5, "A session behind links inside the home is moved whole")
         assertTrue(fm.fileExists(atPath: linkedHome + "/.Trash/\(linked.sessionsFolder ?? "")/dotfiles/claude/projects/-a/\(id(1)).jsonl"), "...from its real place")
-        assertEqual(undo(linkedHome), 0, "...so that the command the log gives runs")
-        assertEqual(snapshot(linkedHome), linkedBefore, "...and puts everything back, links and all")
+        assertEqual(runLoggedUndo(linkedHome), 0, "...so that the command the log gives runs")
+        assertEqual(homeSnapshot(linkedHome), linkedBefore, "...and puts everything back, links and all")
 
         // 5. cdm's cases for what a scan can't see, what changes after it, and what won't move, each in
         //    a home of its own.
@@ -5414,10 +5433,10 @@ struct TestRunner {
         write(files([8], in: grown.project("app"))[1], "more")
         write(files([9], in: grown.project("app"))[0] + "/tool-result")
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: record(5, in: grown.org("a")))
-        let grownBefore = snapshot(grown.home)
+        let grownBefore = homeSnapshot(grown.home)
         let grownProvider = CleanDevMacProvider(environment: environment(grown.home))
         let grownReceipt = grownProvider.performClean([grownRow].compactMap { $0 })
-        let left = snapshot(grown.home)
+        let left = homeSnapshot(grown.home)
         assertEqual(grownBefore.keys.filter { left[$0] == nil && grownBefore[$0]?.hasPrefix("file") == true }.sorted(),
                     [5, 7].flatMap { n in [record(n, in: grown.org("a")), files([n], in: accented[n])[0] + "/subagents/agent-a.jsonl", files([n], in: accented[n])[1]] }
                         .map { String($0.dropFirst(grown.home.count + 1)) }.sorted(), "Only those that nothing happened to are gone")
@@ -5434,13 +5453,13 @@ struct TestRunner {
         for n in [12, 17] { transcript(n, in: held.project("blog")) }
         for folder in [held.project("blog"), held.org("c")] { mode(folder, 0o500) }
         let heldProvider = CleanDevMacProvider(environment: environment(held.home))
-        let heldBefore = snapshot(held.home)
+        let heldBefore = homeSnapshot(held.home)
         if let row = scan(held) {
             _ = heldProvider.performClean([CleanDevMacProvider.Entry(id: row.id, rule: row.rule, paths: row.paths, sizes: row.sizes)])
-            assertEqual(snapshot(held.home), heldBefore, "A row that doesn't say when it was scanned: every transcript may be newer")
+            assertEqual(homeSnapshot(held.home), heldBefore, "A row that doesn't say when it was scanned: every transcript may be newer")
         }
         let heldReceipt = heldProvider.performClean([scan(held)].compactMap { $0 })
-        let heldAfter = snapshot(held.home)
+        let heldAfter = homeSnapshot(held.home)
         assertEqual(heldBefore.keys.filter { heldAfter[$0] == nil && heldBefore[$0]?.hasPrefix("file") == true }.sorted(),
                     [(1, "a"), (4, "d")].flatMap { n, account in [record(n, in: held.org(account)), files([n], in: held.project("app"))[0] + "/subagents/agent-a.jsonl", files([n], in: held.project("app"))[1]] }
                         .map { String($0.dropFirst(held.home.count + 1)) }.sorted(), "Only sessions that could go whole are gone")
@@ -5453,17 +5472,18 @@ struct TestRunner {
         try? fm.moveItem(atPath: held.home + "/.Trash/" + (heldReceipt.sessionsFolder ?? "none"), toPath: dragged)
         let made = (fm.enumerator(atPath: dragged)?.compactMap { $0 as? String } ?? []).map { dragged + "/" + $0 }.filter { !$0.contains(id(1)) && !$0.contains(id(4)) && !$0.hasSuffix(".json") }
         assertEqual(Set(([dragged] + made).map { (try? fm.attributesOfItem(atPath: $0))?[.posixPermissions] as? Int }), [0o700], "No other account can look into the folder")
-        assertEqual(undo(held.home, dragged: true), 0, "The command for a folder in the home folder runs")
+        assertEqual(runLoggedUndo(held.home, dragged: true), 0, "The command for a folder in the home folder runs")
         try? fm.removeItem(atPath: dragged)
-        assertEqual(snapshot(held.home), heldBefore, "...and puts back exactly what was there")
+        assertEqual(homeSnapshot(held.home), heldBefore, "...and puts back exactly what was there")
         // With only those that can't go left.
         session(1, archived: "false", in: held.org("a")); session(4, archived: "false", in: held.org("d"))
-        let stuckBefore = snapshot(held.home)
+        let stuckBefore = homeSnapshot(held.home)
         let none = heldProvider.performClean([scan(held)].compactMap { $0 })
-        assertEqual(snapshot(held.home), stuckBefore, "When no session can go, none has changed")
-        assertEqual(trash(held.home), [], "...the Trash has no empty folder")
+        assertEqual(homeSnapshot(held.home), stuckBefore, "When no session can go, none has changed")
+        assertEqual(trashItems(held.home), [], "...the Trash has no empty folder")
         assertTrue(fm.fileExists(atPath: held.home + "/.Trash"), "...and is still there itself")
         assertTrue(none.sessionsFolder == nil && !none.movedToTrash && none.removedCount == 0, "...and there is nothing to undo")
+        assertTrue(cleanLog(held.home).contains("  nothing to undo: no file stayed in the Trash\n"), "...as the log says after giving the command")
         // Nor does a file come back over one that took its place.
         let second = files([2], in: held.project("app"))[1]
         var replacing = environment(held.home)
@@ -5474,11 +5494,259 @@ struct TestRunner {
         let replaced = CleanDevMacProvider(environment: replacing).performClean([scan(held)].compactMap { $0 })
         assertTrue(replaced.problems.contains("Could not put back ~\(second.dropFirst(held.home.count)): it is in the Trash"), "What can't come back is named")
         assertEqual(try? String(contentsOfFile: held.home + "/.Trash/\(replaced.sessionsFolder ?? "")" + second.dropFirst(held.home.count), encoding: .utf8), "transcript 2", "...and still in the Trash")
-        assertEqual(undo(held.home), 0, "The way back runs")
+        assertEqual(runLoggedUndo(held.home), 0, "The way back runs")
         assertEqual(try? String(contentsOfFile: second, encoding: .utf8), "new", "...and leaves the new transcript alone")
         for folder in [held.project("blog"), held.org("c")] { mode(folder, 0o700) }
 
         print("✅ CleanDevMac archived Claude sessions passed all tests!\n")
+    }
+
+    // MARK: - Test 37c: Cleans the app doesn't see through
+
+    /// The files of session `n` in a home of `makeInterruptedHome`, in the order they move.
+    static func interruptedSession(_ n: Int) -> [String] {
+        let id = String(format: "%08d-0000-4000-8000-%012d", n, n)
+        return [".claude/projects/-p/\(id)", ".claude/projects/-p/\(id).jsonl", "records/a/o/local_\(id).json"]
+    }
+
+    /// A home with a row for each kind of step: two caches, notes for the Trash, three archived
+    /// Claude sessions, and one more cache.
+    static func makeInterruptedHome(_ home: String) {
+        func write(_ name: String, _ text: String) {
+            let path = home + "/" + name
+            try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: path, contents: Data(text.utf8))
+        }
+        for name in ["cache-a", "cache-b", "notes", "later"] { write(name + "/blob", name) }
+        write(".Trash/old", "old")
+        for n in 1...3 {
+            let files = interruptedSession(n)
+            write(files[0] + "/agent.jsonl", "agent \(n)")
+            write(files[1], "transcript \(n)")
+            write(files[2], #"{"cliSessionId":"\#((files[0] as NSString).lastPathComponent)","isArchived":true}"#)
+        }
+    }
+
+    static var interruptedRules: CleanDevMacRuleSet {
+        func rule(_ name: String, _ kind: CleanDevMacRule.Kind, _ method: CleanDevMacRule.Method, _ patterns: [String]) -> CleanDevMacRule {
+            CleanDevMacRule(kind: kind, icon: "🧪", name: name, desc: "", method: method, isDefault: true, patterns: patterns, procs: [])
+        }
+        return CleanDevMacRuleSet(rules: [
+            rule("Caches", .paths, .rm, ["~/cache-a", "~/cache-b"]), rule("Notes", .paths, .trash, ["~/notes"]),
+            rule("Archived", .claudeArchived, .trash, ["~/records/*/*"]), rule("Later", .paths, .rm, ["~/later"]),
+        ], terminalOnly: [], source: .remote)
+    }
+
+    /// A provider for `home` that calls `moving` with the name of each thing that is about to go to
+    /// the Trash, on the clean's own thread.
+    static func interruptedProvider(_ home: String, moving: @escaping @Sendable (_ name: String, _ provider: CleanDevMacProvider) -> Void) -> CleanDevMacProvider {
+        let box = ResultBox<CleanDevMacProvider>()
+        @Sendable func move(_ path: String, to destination: String) throws {
+            if let provider = box.value { moving((path as NSString).lastPathComponent, provider) }
+            try CleanDevMacEngine.move(path, to: destination)
+        }
+        var environment = CleanDevMacProvider.Environment(
+            home: home, bundledRules: nil, processEnvironment: [:], fetchRemoteRules: { $0(interruptedRules) },
+            moveToTrash: { try move($0.path, to: home + "/.Trash/" + $0.lastPathComponent) }, git: nil
+        )
+        environment.moveSessionFile = { try move($0, to: $1) }
+        let provider = CleanDevMacProvider(environment: environment)
+        box.value = provider
+        return provider
+    }
+
+    /// The child: a clean of `home` as the window starts it, that stands still in the middle of the
+    /// second session until it is told to stop.
+    static func runCleanUntilKilled(home: String) -> Never {
+        let provider = interruptedProvider(home) { name, provider in
+            guard name == (interruptedSession(2)[1] as NSString).lastPathComponent else { return }
+            FileHandle.standardOutput.write(Data("half way\n".utf8))
+            let deadline = Date().addingTimeInterval(20)
+            while !provider.isStopping, Date() < deadline { usleep(5_000) }
+        }
+        func wait(_ phase: CleanDevMacProvider.Phase) {
+            let deadline = Date().addingTimeInterval(20)
+            while provider.snapshot.phase != phase, Date() < deadline { usleep(5_000) }
+        }
+        provider.startScan()
+        wait(.ready)
+        provider.clean(Set(provider.snapshot.entries.map(\.id)))
+        wait(.finished)
+        // The signal ends it, once the clean has stopped.
+        sleep(20)
+        exit(3)
+    }
+
+    /// What a crash, a quit and a SIGTERM in the middle of a clean leave behind: the log up to there,
+    /// with the way back for what it moved, and every archived session in one piece. Up to 1.4.5 the
+    /// log was written once, at the end, and a quit cut a session in two.
+    static func testCleanDevMacInterruptedCleans() {
+        print("Testing CleanDevMac interrupted cleans...")
+        let fm = FileManager.default
+        let root = NSTemporaryDirectory() + "lightspot-cdm-interrupted-\(getpid())"
+        try? fm.removeItem(atPath: root)
+        defer { try? fm.removeItem(atPath: root) }
+
+        /// A home of its own, its provider, and its rows in the order of the rules.
+        func place(_ name: String, moving: @escaping @Sendable (_ name: String, _ provider: CleanDevMacProvider) -> Void = { _, _ in })
+            -> (home: String, provider: CleanDevMacProvider, rows: [CleanDevMacProvider.Entry]) {
+            let home = root + "/" + name
+            makeInterruptedHome(home)
+            let provider = interruptedProvider(home, moving: moving)
+            return (home, provider, provider.scanEntries(interruptedRules).entries.sorted { $0.id < $1.id })
+        }
+        /// Where each of the three sessions is.
+        func sessions(_ home: String) -> [String] {
+            (1...3).map { n in
+                let files = interruptedSession(n)
+                let folders = trashItems(home).map { home + "/.Trash/" + $0 + "/" }
+                let here = files.filter { fm.fileExists(atPath: home + "/" + $0) }.count
+                let gone = files.filter { file in folders.contains { fm.fileExists(atPath: $0 + file) } }.count
+                return (here, gone) == (3, 0) ? "in place" : (here, gone) == (0, 3) ? "in the Trash" : "in two halves"
+            }
+        }
+        /// A log's lines, without its rules and dates.
+        func lines(_ log: String?) -> [String] {
+            (log ?? "").components(separatedBy: "\n").filter { !$0.isEmpty && !$0.hasPrefix("====") }.map { line in
+                ["CleanDevMac run (Lightspot)", "Finished", "Stopped by a quit"].first { line.hasPrefix($0 + ": ") } ?? line
+            }
+        }
+        func wayBack(_ home: String) -> [String] {
+            let folder = trashItems(home).first { $0.hasPrefix("Archived") } ?? "none"
+            return ["  to undo, with Claude quit: cd ~/.Trash/\"\(folder)\" && pax -rwk -pe . ~",
+                    "  if that says \"Operation not permitted\", drag that folder from the Trash to your home folder in Finder, then: cd ~/\"\(folder)\" && pax -rwk -pe . ~"]
+        }
+        func trashed(_ count: Int, _ home: String) -> String {
+            "  trashed: \(count) of 3 sessions, in ~/.Trash/\(trashItems(home).first { $0.hasPrefix("Archived") } ?? "none")"
+        }
+        let start = ["CleanDevMac run (Lightspot)", "▸ Caches", "  deleted: ~/cache-a", "  deleted: ~/cache-b", "▸ Notes"]
+        let transcript = (interruptedSession(2)[1] as NSString).lastPathComponent, record = (interruptedSession(2)[2] as NSString).lastPathComponent
+
+        // 1. The log, as the clean goes.
+        let seen = ResultBox<[String]>()
+        let whole = place("whole") { _, provider in seen.value = (seen.value ?? []) + [cleanLog(provider.environment.home)] }
+        _ = whole.provider.performClean(whole.rows)
+        assertEqual(seen.value?.count, 10, "The notes, and three files of each session")
+        assertEqual(lines(seen.value?.first), start, "What is gone is in the log before the next thing goes")
+        assertEqual(lines(seen.value?.dropFirst().first), start + ["  trashed: ~/notes", "▸ Archived"] + wayBack(whole.home),
+                    "...and the way back before the first file of a session does")
+        let complete = start + ["  trashed: ~/notes", "▸ Archived"] + wayBack(whole.home) + [trashed(3, whole.home), "▸ Later", "  deleted: ~/later", "Finished"]
+        assertEqual(lines(cleanLog(whole.home)), complete, "The whole of it, in the order it happened")
+
+        // 2. A crash, or a forced quit, in the middle of the second session: its transcript is in the
+        //    Trash, its record is not.
+        let crashed = root + "/crashed"
+        let crash = place("crash") { name, provider in
+            if name == record { try? FileManager.default.copyItem(atPath: provider.environment.home, toPath: crashed) }
+        }
+        let crashBefore = homeSnapshot(crash.home)
+        _ = crash.provider.performClean(crash.rows.filter { $0.rule.kind == .claudeArchived })
+        assertEqual(sessions(crashed), ["in the Trash", "in two halves", "in place"], "Premise: that is where it ended")
+        assertEqual(runLoggedUndo(crashed), 0, "The log has the command already")
+        assertEqual(homeSnapshot(crashed), crashBefore, "...and it brings back the session in two halves as well")
+
+        // 3. A quit there waits for the session in hand and for the log's last line, for nothing more.
+        let atQuit = ResultBox<String>()
+        let hasQuit = DispatchSemaphore(value: 0)
+        let quit = place("quit") { name, provider in
+            guard name == transcript else { return }
+            Thread.detachNewThread {
+                provider.stopCleaning(within: 30)
+                atQuit.value = cleanLog(provider.environment.home)
+                hasQuit.signal()
+            }
+            let deadline = Date().addingTimeInterval(10)
+            while !provider.isStopping, Date() < deadline { usleep(1_000) }
+        }
+        let quitBefore = homeSnapshot(quit.home).filter { !["cache-a", "cache-b", "notes"].contains(($0.key as NSString).pathComponents[0]) }
+        let quitReceipt = quit.provider.performClean(quit.rows)
+        assertTrue(hasQuit.wait(timeout: .now() + 15) == .success, "The quit goes on as soon as the clean has stopped, not when its time is up")
+        assertEqual(sessions(quit.home), ["in the Trash", "in the Trash", "in place"], "The session in hand goes whole, and no other after it")
+        assertTrue(fm.fileExists(atPath: quit.home + "/later/blob"), "...nor the next row")
+        assertEqual(lines(cleanLog(quit.home)), start + ["  trashed: ~/notes", "▸ Archived"] + wayBack(quit.home)
+            + [trashed(2, quit.home), "  stopped: 1 still in place", "Stopped by a quit"], "The log says how far it got")
+        assertEqual(atQuit.value, cleanLog(quit.home), "...and is complete before the app goes")
+        assertEqual(quitReceipt.removedCount, 9, "So is the receipt")
+        assertEqual(quitReceipt.problems, [], "...which calls nothing a problem")
+        assertEqual(runLoggedUndo(quit.home), 0, "The way back runs")
+        assertEqual(homeSnapshot(quit.home), quitBefore, "...and brings both sessions back")
+
+        // 4. Any other step it cuts short: a big cache can take minutes to delete. Asked from the step
+        //    itself, a quit that waited for it would take its whole limit. Before the sessions, and after.
+        for order in [[0, 1, 2, 3], [2, 1, 3]] {
+            let cutLog = ResultBox<String>(), took = ResultBox<TimeInterval>()
+            let cut = place("cut-\(order[0])") { name, provider in
+                guard name == "notes" else { return }
+                let began = Date()
+                provider.stopCleaning(within: 5)
+                took.value = Date().timeIntervalSince(began)
+                cutLog.value = cleanLog(provider.environment.home)
+            }
+            _ = cut.provider.performClean(order.map { cut.rows[$0] })
+            assertTrue((took.value ?? 99) < 5, "A quit waits for no other step")
+            let before = order[0] == 0 ? start : ["CleanDevMac run (Lightspot)", "▸ Archived"] + wayBack(cut.home) + [trashed(3, cut.home), "▸ Notes"]
+            assertEqual(lines(cutLog.value), before + ["  stopped while moving to the Trash: ~/notes", "Stopped by a quit"], "...which the log names")
+            assertEqual(cleanLog(cut.home), cutLog.value, "...as its last word")
+            assertEqual(sessions(cut.home), Array(repeating: order[0] == 0 ? "in place" : "in the Trash", count: 3), "...and no session begins after it")
+            assertTrue(fm.fileExists(atPath: cut.home + "/later/blob"), "...nor anything else")
+        }
+        let between = place("between")
+        _ = between.provider.performClean(between.rows) { done in if done == 1 { between.provider.stopCleaning() } }
+        assertEqual(lines(cleanLog(between.home)), Array(start.prefix(3)) + ["Stopped by a quit"], "Between two steps there is nothing to name")
+        assertTrue(fm.fileExists(atPath: between.home + "/cache-b/blob"), "...and the next one doesn't begin")
+
+        // 5. A session that takes longer than a quit can wait still goes whole if the app lives on.
+        let late = place("late") { name, provider in if name == transcript { provider.stopCleaning(within: 0.05) } }
+        _ = late.provider.performClean(late.rows)
+        assertEqual(sessions(late.home), ["in the Trash", "in the Trash", "in place"], "A quit waits only so long, and the session goes on")
+        assertEqual(lines(cleanLog(late.home)).suffix(3), [trashed(2, late.home), "  stopped: 1 still in place", "Stopped by a quit"], "...as the log says")
+        // The last thing there was to do: that clean is finished, not stopped.
+        let last = place("last") { name, provider in
+            if name == (interruptedSession(3)[1] as NSString).lastPathComponent { provider.stopCleaning(within: 0.05) }
+        }
+        _ = last.provider.performClean(last.rows.filter { $0.rule.kind == .claudeArchived })
+        assertEqual(lines(cleanLog(last.home)).suffix(2), [trashed(3, last.home), "Finished"], "With everything done, the log doesn't say it was stopped")
+
+        // 6. With nothing running a quit waits for nothing, and no clean begins after it.
+        let over = place("over")
+        let overBefore = homeSnapshot(over.home)
+        over.provider.stopCleaning()
+        let nothing = over.provider.performClean(over.rows)
+        assertEqual(homeSnapshot(over.home), overBefore, "After a quit no clean begins")
+        assertTrue(nothing.removedCount == 0 && cleanLog(over.home).isEmpty, "...and the log has no word of one")
+
+        // 7. A log that can't be written at first, as on a full disk, has it all once it can...
+        let full = place("full") { name, provider in if name == "notes" { chmod(provider.environment.home + "/.cleandevmac", 0o700) } }
+        mkdir(full.home + "/.cleandevmac", 0o500)
+        _ = full.provider.performClean(full.rows)
+        assertEqual(lines(cleanLog(full.home)).count, complete.count, "Nothing is missing from a log there was no room for at first")
+        assertEqual(lines(cleanLog(full.home)).prefix(5), start.prefix(5), "...from its beginning")
+        // ...and so has one that cdm cuts down meanwhile, which puts a new file in its place.
+        let shared = place("shared") { name, provider in
+            guard name == "notes" else { return }
+            let log = CleanDevMacEngine.logURL(home: provider.environment.home)
+            try? Data((cleanLog(provider.environment.home) + "cdm's own line\n").utf8).write(to: log, options: .atomic)
+        }
+        _ = shared.provider.performClean(shared.rows)
+        assertEqual(lines(cleanLog(shared.home)).prefix(7), (start + ["cdm's own line", "  trashed: ~/notes"]).prefix(7), "Each line goes to the end of the log that is there")
+
+        // 8. SIGTERM, which is how install.sh stops the copy that runs, is a quit as well.
+        let killed = root + "/killed"
+        makeInterruptedHome(killed)
+        let child = HolderProcess(arguments: ["--clean-until-killed", killed])
+        assertTrue(child.waitFor("half way"), "The child is in the middle of the second session")
+        kill(child.pid, SIGTERM)
+        child.process.waitUntilExit()
+        assertTrue(child.process.terminationReason == .uncaughtSignal && child.process.terminationStatus == SIGTERM, "SIGTERM still ends the app")
+        assertEqual(sessions(killed), ["in the Trash", "in the Trash", "in place"], "...after the session in hand")
+        assertEqual(lines(cleanLog(killed)).suffix(3), [trashed(2, killed), "  stopped: 1 still in place", "Stopped by a quit"], "...and the log's last line")
+
+        // 9. AppMain.swift, which no runner can compile in, asks for all this on every quit.
+        let app = (try? String(contentsOfFile: "Sources/Lightspot/AppMain.swift", encoding: .utf8)) ?? ""
+        assertTrue(app.range(of: #"func applicationShouldTerminate\([^{]*\{\s*CleanDevMacProvider\.shared\.stopCleaning\(\)\s*return \.terminateNow"#,
+                             options: .regularExpression) != nil, "The app stops a clean before it quits")
+
+        print("✅ CleanDevMac interrupted cleans passed all tests!\n")
     }
 
     // MARK: - Test 38: Installers for setup-zsh, MacStats and setup-zsh's dev tools menu

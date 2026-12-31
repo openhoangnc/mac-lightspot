@@ -1492,25 +1492,37 @@ enum CleanDevMacEngine {
         return Data(header.utf8) + tail
     }
 
-    /// Appends one run's receipt, rotating first. Best effort: a log that cannot be written
-    /// never stops or fails a clean.
-    static func appendToLog(_ text: String, home: String, now: Date = Date()) {
-        appendToLog(text, url: logURL(home: home), now: now)
+    /// Cuts a log that is over cdm's cap: once per run, before its first line.
+    static func rotateLog(_ url: URL, now: Date) {
+        guard let existing = try? Data(contentsOf: url), let rotated = rotatedLog(existing, now: now) else { return }
+        try? rotated.write(to: url, options: .atomic)
     }
 
-    /// The same for any log kept under cdm's cap (Mac Tweaks' receipts).
+    /// Adds `data` at the end of the log, whoever else writes there meanwhile, as cdm's `tee -a`
+    /// does, and returns what it didn't take. Best effort: a log that cannot be written never
+    /// stops or fails a clean.
+    static func append(_ data: Data, to url: URL) -> Data {
+        let flags = O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC
+        var descriptor = open(url.path, flags, 0o644)
+        if descriptor < 0, errno == ENOENT {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            descriptor = open(url.path, flags, 0o644)
+        }
+        guard descriptor >= 0 else { return data }
+        defer { close(descriptor) }
+        var rest = data
+        while !rest.isEmpty {
+            let count = rest.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { break }
+            rest = Data(rest.dropFirst(count))
+        }
+        return rest
+    }
+
+    /// Appends a whole receipt to a log kept under cdm's cap (Mac Tweaks').
     static func appendToLog(_ text: String, url: URL, now: Date = Date()) {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let existing = try? Data(contentsOf: url), let rotated = rotatedLog(existing, now: now) {
-            try? rotated.write(to: url, options: .atomic)
-        }
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: nil)
-        }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: Data(text.utf8))
+        rotateLog(url, now: now)
+        _ = append(Data(text.utf8), to: url)
     }
 }
