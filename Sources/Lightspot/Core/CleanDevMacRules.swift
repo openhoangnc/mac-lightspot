@@ -27,6 +27,10 @@ struct CleanDevMacRule: Sendable, Equatable {
         /// Claude Code sessions, in the project folders `candidates` names, untouched for
         /// `idleDays`: always to the Trash and never ticked, whatever the rule says.
         case claudeTranscripts = "claude-transcripts"
+        /// The sessions archived in Claude desktop that nothing else needs: its records, in the
+        /// folders `candidates` names, each with its transcripts. Always to the Trash, in one
+        /// folder, and never ticked, whatever the rule says.
+        case claudeArchived = "claude-archived"
         /// The copies of its app bundle a Chromium browser clones at every launch and
         /// leaves behind when it is killed, matched by `candidates` in the user folder's X:
         /// never one a running copy of the app may use, sized by what the copies alone hold.
@@ -58,8 +62,8 @@ struct CleanDevMacRule: Sendable, Equatable {
     let isDefault: Bool
     /// `~` and `*` patterns, or ones starting with `@cache/`, `@temp/` or `@boot-temp/` for
     /// the user folder's C, T and X: the rule's `paths`, its `images` for the Android image
-    /// kinds, or its `candidates` for `.olderVersions`, `.claudeTranscripts` and
-    /// `.codeSignClones`.
+    /// kinds, or its `candidates` for `.olderVersions`, `.claudeTranscripts`, `.claudeArchived`
+    /// and `.codeSignClones`.
     let patterns: [String]
     /// Process names of the apps that rewrite this category's caches while they run.
     let procs: [String]
@@ -220,7 +224,11 @@ enum CleanDevMacRules {
                 if !name.isEmpty { file.terminalOnly.append(name) }
                 continue
             }
-            guard let method = CleanDevMacRule.Method(rawValue: category["method"] as? String ?? "rm") else { continue }
+            let kind = CleanDevMacRule.Kind(rawValue: kindName).flatMap { $0 == .project ? nil : $0 } ?? .paths
+            // A session is the one record of a conversation: cdm only ever moves one to the Trash,
+            // and never ticks it, whatever the rule says.
+            let sessions = kind == .claudeTranscripts || kind == .claudeArchived
+            guard let method = sessions ? .trash : CleanDevMacRule.Method(rawValue: category["method"] as? String ?? "rm") else { continue }
             if kindName == "project" {
                 // A name with a find wildcard could match more than it says: cdm skips it.
                 let dirs = strings(category["dirs"]).filter { !$0.contains(where: { "*?[".contains($0) }) }
@@ -233,7 +241,6 @@ enum CleanDevMacRules {
                 if !name.isEmpty { file.projects.categoryNames.append(name) }
                 continue
             }
-            let kind = CleanDevMacRule.Kind(rawValue: kindName).flatMap { $0 == .project ? nil : $0 } ?? .paths
             let patterns = strings(category[patternField(kind)])
             guard !patterns.isEmpty else { continue }
             // The idle kinds go by an age; without a usable one cdm offers nothing for them.
@@ -242,16 +249,13 @@ enum CleanDevMacRules {
                 guard let days = dayCount(category["idleDays"]) else { continue }
                 idleDays = days
             }
-            // A transcript is the one record of a conversation: cdm only ever moves it to
-            // the Trash, and never ticks it, whatever the rule says.
-            let transcripts = kind == .claudeTranscripts
             file.rules.append(CleanDevMacRule(
                 kind: kind,
                 icon: category["icon"] as? String ?? "",
                 name: name,
                 desc: category["desc"] as? String ?? "",
-                method: transcripts ? .trash : method,
-                isDefault: transcripts ? false : category["default"] as? Bool ?? false,
+                method: method,
+                isDefault: sessions ? false : category["default"] as? Bool ?? false,
                 patterns: patterns,
                 procs: strings(category["procs"]),
                 idleDays: idleDays
@@ -265,7 +269,7 @@ enum CleanDevMacRules {
     static func patternField(_ kind: CleanDevMacRule.Kind) -> String {
         switch kind {
         case .androidImages, .androidIdleImages: return "images"
-        case .olderVersions, .claudeTranscripts, .codeSignClones: return "candidates"
+        case .olderVersions, .claudeTranscripts, .claudeArchived, .codeSignClones: return "candidates"
         case .paths, .project: return "paths"
         }
     }

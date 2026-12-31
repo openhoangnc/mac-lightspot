@@ -99,13 +99,17 @@ final class CleanDevMacProvider: @unchecked Sendable {
         /// repo's row, where regenerable folders are deleted and other ignored files go to
         /// the Trash.
         let methods: [CleanDevMacRule.Method]
+        /// When the scan that found it began. An archived Claude session with a transcript that was
+        /// written to since stays: in a row that doesn't say, every one that has a transcript.
+        let scannedAt: Date
 
-        init(id: Int, rule: CleanDevMacRule, paths: [String], sizes: [Int], methods: [CleanDevMacRule.Method]? = nil) {
+        init(id: Int, rule: CleanDevMacRule, paths: [String], sizes: [Int], methods: [CleanDevMacRule.Method]? = nil, scannedAt: Date = .distantPast) {
             self.id = id
             self.rule = rule
             self.paths = paths
             self.sizes = sizes
             self.methods = methods ?? Array(repeating: rule.method, count: paths.count)
+            self.scannedAt = scannedAt
         }
 
         var sizeKB: Int { sizes.reduce(0, +) }
@@ -148,10 +152,14 @@ final class CleanDevMacProvider: @unchecked Sendable {
         let freedKB: Int
         let removedCount: Int
         let movedToTrash: Bool
-        /// One line per path that was refused or could not be removed.
+        /// One line per path that was refused or could not be removed, and per count of archived
+        /// Claude sessions that stayed.
         let problems: [String]
         let diskBefore: CleanDevMacEngine.DiskStats?
         let diskAfter: CleanDevMacEngine.DiskStats?
+        /// The folder in the Trash the archived Claude sessions went to; the log has the command
+        /// that puts them back.
+        var sessionsFolder: String? = nil
     }
 
     struct Snapshot: Sendable, Equatable {
@@ -192,6 +200,11 @@ final class CleanDevMacProvider: @unchecked Sendable {
         /// This user's running app processes, which the clone kind keeps the copies of; with
         /// none it offers nothing.
         var appProcesses: @Sendable () -> [CleanDevMacEngine.AppProcess] = { [] }
+        /// Moves one file or folder of an archived Claude session to its place in the Trash, or
+        /// back. It refuses unless an environment says how, so what only reads never moves one.
+        var moveSessionFile: @Sendable (_ path: String, _ destination: String) throws -> Void = { _, _ in
+            throw CocoaError(.featureUnsupported)
+        }
 
         static var live: Environment {
             let home = NSHomeDirectory()
@@ -203,7 +216,8 @@ final class CleanDevMacProvider: @unchecked Sendable {
                 moveToTrash: { try CleanDevMacEngine.moveToTrash($0) },
                 restartEstimate: { CleanDevMacEngine.restartEstimate(home: home) },
                 userFolder: CleanDevMacEngine.userFolder(),
-                appProcesses: { CleanDevMacEngine.runningAppProcesses() }
+                appProcesses: { CleanDevMacEngine.runningAppProcesses() },
+                moveSessionFile: { try CleanDevMacEngine.move($0, to: $1) }
             )
         }
     }
@@ -414,6 +428,10 @@ final class CleanDevMacProvider: @unchecked Sendable {
             ? CleanDevMacEngine.avdImageUsers(home: home, environment: environment.processEnvironment)
             : []
         let imagesInUse = avdUsers.map(\.ref)
+        // Before any row: the old transcripts' leaves out what the archived sessions' offers,
+        // whichever rule comes first, so that a transcript is offered and counted once.
+        let archived = rules.rules.map { $0.kind == .claudeArchived ? archivedSessions($0, physicalHome: physicalHome) : [] }
+        let archivedPaths = Set(archived.joined().flatMap(\.paths))
         var terminalOnly = rules.terminalOnly
         if !rules.projects.isEmpty && environment.git == nil {
             // Nothing can be proven ignored without git, so the repo scan stays with cdm.
@@ -439,8 +457,11 @@ final class CleanDevMacProvider: @unchecked Sendable {
             case .claudeTranscripts:
                 guard let days = rule.idleDays else { continue }
                 let old = CleanDevMacEngine.oldTranscripts(patterns: rule.patterns, days: days, now: seconds,
-                                                           home: home, physicalHome: physicalHome)
-                if old.sessions > 0 { candidates.append((id, Self.transcriptsRule(rule, sessions: old.sessions), old.paths)) }
+                                                           home: home, physicalHome: physicalHome, offered: archivedPaths)
+                if old.sessions > 0 { candidates.append((id, Self.sessionsRule(rule, sessions: old.sessions), old.paths)) }
+            case .claudeArchived:
+                let sessions = archived[id].reduce(0) { $0 + $1.sessions }
+                if sessions > 0 { candidates.append((id, Self.sessionsRule(rule, sessions: sessions), archived[id].flatMap(\.paths))) }
             case .olderVersions:
                 let paths = CleanDevMacEngine.olderVersionPaths(patterns: rule.patterns, home: home, physicalHome: physicalHome)
                 if !paths.isEmpty { candidates.append((id, rule, paths)) }
@@ -464,7 +485,7 @@ final class CleanDevMacProvider: @unchecked Sendable {
 
         let measured = Self.measure(candidates.map(\.paths), progress: progress)
         let entries = candidates.enumerated()
-            .map { Entry(id: $0.element.id, rule: $0.element.rule, paths: $0.element.paths, sizes: measured[$0.offset]) }
+            .map { Entry(id: $0.element.id, rule: $0.element.rule, paths: $0.element.paths, sizes: measured[$0.offset], scannedAt: now) }
         return (Self.biggestFirst(entries + sized), terminalOnly)
     }
 
@@ -494,8 +515,19 @@ final class CleanDevMacProvider: @unchecked Sendable {
         )
     }
 
-    /// The old transcripts' row, saying how many sessions it holds, as cdm's row does.
-    static func transcriptsRule(_ rule: CleanDevMacRule, sessions: Int) -> CleanDevMacRule {
+    /// The archived sessions `rule` offers now: at the scan, and again at the clean, which
+    /// passes the paths it is about to move (`CleanDevMacEngine.archivedSessions`).
+    private func archivedSessions(_ rule: CleanDevMacRule, physicalHome: String,
+                                  planned: (paths: Set<String>, since: Date)? = nil) -> [CleanDevMacEngine.ArchivedUnit] {
+        let home = environment.home
+        let claudeFolder = CleanDevMacEngine.claudeFolder(home: home, environment: environment.processEnvironment)
+        return CleanDevMacEngine.archivedSessions(patterns: rule.patterns, claudeFolder: claudeFolder,
+                                                  home: home, physicalHome: physicalHome, planned: planned)
+    }
+
+    /// The row of the old transcripts or the archived sessions, saying how many sessions it
+    /// holds, as cdm's rows do.
+    static func sessionsRule(_ rule: CleanDevMacRule, sessions: Int) -> CleanDevMacRule {
         CleanDevMacRule(
             kind: rule.kind, icon: rule.icon, name: rule.name,
             desc: "\(sessions) \(sessions == 1 ? "session" : "sessions"). \(rule.desc)",
@@ -635,9 +667,16 @@ final class CleanDevMacProvider: @unchecked Sendable {
         }
     }
 
-    /// Blocking: removes every path of `entries` with its category's method, each through
-    /// the safety gate, and appends the run to cdm's log. A path two categories share is
-    /// removed, and counted, once.
+    /// cdm's `clean_order`: the rows as listed, but the one that empties the Trash first. After
+    /// a row that moves things there it would erase them for good, in the run that calls them
+    /// recoverable.
+    static func cleanOrder(_ entries: [Entry]) -> [Entry] {
+        entries.filter { $0.rule.method == .emptytrash } + entries.filter { $0.rule.method != .emptytrash }
+    }
+
+    /// Blocking: removes every path of `entries` (in `cleanOrder`) with its category's method,
+    /// each through the safety gate, and appends the run to cdm's log. A path two categories
+    /// share is removed, and counted, once.
     func performClean(_ entries: [Entry], now: Date = Date(), progress: ((Int) -> Void)? = nil) -> Receipt {
         let home = environment.home
         let physicalHome = CleanDevMacEngine.physicalPath(home)
@@ -648,9 +687,23 @@ final class CleanDevMacProvider: @unchecked Sendable {
         var removed = 0
         var movedToTrash = false
         var problems: [String] = []
+        var sessionsFolder: String?
         var done = 0
-        for entry in entries {
+        for entry in Self.cleanOrder(entries) {
             log += "▸ \(entry.rule.name)\n"
+            if entry.rule.kind == .claudeArchived {
+                let run = trashArchivedSessions(entry, physicalHome: physicalHome, now: now) { progress?(done + $0) }
+                done += entry.paths.count
+                log += run.log
+                problems += run.problems
+                removed += run.moved.count
+                freed += zip(entry.paths, entry.sizes).reduce(0) { run.moved.contains($1.0) ? $0 + $1.1 : $0 }
+                if let folder = run.folder {
+                    movedToTrash = true
+                    sessionsFolder = folder
+                }
+                continue
+            }
             // One line for a clone row's copies, as cdm writes it: a test script can leave
             // a thousand.
             let oneLine = entry.rule.kind == .codeSignClones
@@ -700,8 +753,102 @@ final class CleanDevMacProvider: @unchecked Sendable {
             movedToTrash: movedToTrash,
             problems: problems,
             diskBefore: diskBefore,
-            diskAfter: CleanDevMacEngine.diskStats(path: home)
+            diskAfter: CleanDevMacEngine.diskStats(path: home),
+            sessionsFolder: sessionsFolder
         )
+    }
+
+    /// What cleaning the archived sessions' row did.
+    private struct ArchivedRun {
+        var log = ""
+        var moved = Set<String>()
+        var problems: [String] = []
+        /// The folder in the Trash, once something is in it.
+        var folder: String?
+    }
+
+    /// Blocking: cdm's `run_session_trash`. The records are read again, since a session can be
+    /// unarchived, resumed or gone on with while the list is open, and only what both reads offer
+    /// moves: each session whole, its record last, and those that share a transcript together.
+    /// When one of the files won't move, the ones before it come back and all of them stay.
+    /// Everything goes to one folder in the Trash that keeps the paths below the home folder, so
+    /// that one command, which the log gives, puts it all back.
+    private func trashArchivedSessions(_ entry: Entry, physicalHome: String, now: Date, progress: (Int) -> Void) -> ArchivedRun {
+        let home = environment.home
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "Archived Claude sessions \(formatter.string(from: now))"
+        let folder = CleanDevMacEngine.trashPath(home: home) + "/" + name
+        let units = archivedSessions(entry.rule, physicalHome: physicalHome, planned: (Set(entry.paths), entry.scannedAt))
+        var run = ArchivedRun()
+        var gone = 0
+        var kept = 0
+        var done = 0
+        for unit in units {
+            var moved: [(path: String, destination: String)] = []
+            var isStuck = false
+            for path in unit.paths where !isStuck {
+                let destination = CleanDevMacEngine.destination(of: path, in: folder, physicalHome: physicalHome)
+                let outcome = CleanDevMacEngine.delete(path, method: .trash, home: home, physicalHome: physicalHome) { _ in
+                    try environment.moveSessionFile(path, destination)
+                }
+                switch outcome {
+                case .trashed:
+                    moved.append((path, destination))
+                case .alreadyGone, .deleted:
+                    break
+                case .unsafe, .failed:
+                    var reason = "unsafe"
+                    if case .failed(let text) = outcome { reason = text }
+                    let shown = CleanDevMacEngine.displayPath(path, home: home)
+                    run.log += "  failed to trash: \(shown) (\(reason))\n"
+                    run.problems.append("Could not trash \(shown): \(reason)")
+                    isStuck = true
+                    CleanDevMacEngine.removeEmptyFolders(from: (destination as NSString).deletingLastPathComponent, upTo: folder)
+                }
+            }
+            if isStuck {
+                for file in moved.reversed() {
+                    do { try environment.moveSessionFile(file.destination, file.path) } catch {
+                        // Claude, still running, can have written a new one in its place.
+                        let shown = CleanDevMacEngine.displayPath(file.path, home: home)
+                        run.log += "  failed to put back: \(shown) (\(error.localizedDescription))\n"
+                        run.problems.append("Could not put back \(shown): it is in the Trash")
+                        run.folder = name
+                    }
+                    CleanDevMacEngine.removeEmptyFolders(from: (file.destination as NSString).deletingLastPathComponent, upTo: folder)
+                }
+                kept += unit.sessions
+            } else {
+                run.moved.formUnion(moved.map(\.path))
+                if !moved.isEmpty { run.folder = name }
+                gone += unit.sessions
+            }
+            done += unit.paths.count
+            progress(done)
+        }
+        progress(entry.paths.count)
+        let all = entry.paths.filter(CleanDevMacEngine.isSessionRecord).count
+        let changed = all - gone - kept
+        if gone > 0 { run.log += "  trashed: \(gone) of \(all) sessions, in ~/.Trash/\(name)\n" }
+        if kept > 0 {
+            run.log += "  kept: \(kept) with a file that would not move\n"
+            run.problems.append("Kept \(kept) archived \(kept == 1 ? "session" : "sessions") with a file that would not move")
+        }
+        if changed > 0 {
+            run.log += "  left alone: \(changed) that changed since the scan\n"
+            run.problems.append("Left \(changed) archived \(changed == 1 ? "session" : "sessions") that changed since the scan")
+        }
+        if run.folder != nil {
+            // -k: never over a file that is there again. ditto would, and stops at a symlink.
+            let back = "&& pax -rwk -pe . ~"
+            run.log += "  to undo, with Claude quit: cd ~/.Trash/\"\(name)\" \(back)\n"
+            // macOS lets only the app that filed something in the Trash read it there, or one
+            // with Full Disk Access.
+            run.log += "  if that says \"Operation not permitted\", drag that folder from the Trash to your home folder in Finder, then: cd ~/\"\(name)\" \(back)\n"
+        }
+        return run
     }
 
     /// The `procs` of `entries` that are running now: apps that would rewrite the caches

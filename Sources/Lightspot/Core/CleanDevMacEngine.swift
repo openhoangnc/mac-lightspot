@@ -316,18 +316,12 @@ enum CleanDevMacEngine {
 
     /// cdm's `register_transcripts`: in each project folder `patterns` match, the
     /// `<id>.jsonl` transcripts older than `days` days (`isOlder`), each with its `<id>/`
-    /// folder of subagent transcripts and tool output. Never a running session's, and never
-    /// a name that is not a session id — so never auto memory's `memory/`.
-    static func oldTranscripts(patterns: [String], days: Int, now: Int, home: String, physicalHome: String) -> OldTranscripts {
-        var folders: [String] = []
-        var seen = Set<String>()
-        for pattern in patterns where !pattern.isEmpty {
-            let expanded = expandTilde(pattern, home: home)
-            guard !isOutOfScope(expanded, home: home) else { continue }
-            for match in expandGlob(expanded) where fileType(match) == S_IFDIR && seen.insert(match).inserted {
-                folders.append(match)
-            }
-        }
+    /// folder of subagent transcripts and tool output. Never a running session's, never one of
+    /// `offered` (what the archived sessions' row holds), and never a name that is not a session
+    /// id — so never auto memory's `memory/`.
+    static func oldTranscripts(patterns: [String], days: Int, now: Int, home: String, physicalHome: String,
+                               offered: Set<String> = []) -> OldTranscripts {
+        let folders = matchedFolders(patterns, home: home)
         // The sessions/ that lists running sessions sits beside projects/.
         var running = Set<String>()
         var roots = Set<String>()
@@ -344,7 +338,7 @@ enum CleanDevMacEngine {
                 let id = String(name.dropLast(".jsonl".count))
                 let transcript = folder + "/" + name
                 var info = stat()
-                guard isSessionID(id), !running.contains(id), lstat(transcript, &info) == 0,
+                guard isSessionID(id), !running.contains(id), !offered.contains(transcript), lstat(transcript, &info) == 0,
                       info.st_mode & S_IFMT == S_IFREG, isOlder(mtime: Int(info.st_mtimespec.tv_sec), than: days, now: now),
                       isSafeTarget(transcript, home: home, physicalHome: physicalHome) else { continue }
                 paths.append(transcript)
@@ -358,6 +352,327 @@ enum CleanDevMacEngine {
             }
         }
         return OldTranscripts(paths: paths, sessions: sessions)
+    }
+
+    /// Every folder `patterns` match, once, in pattern order.
+    private static func matchedFolders(_ patterns: [String], home: String) -> [String] {
+        var folders: [String] = []
+        var seen = Set<String>()
+        for pattern in patterns where !pattern.isEmpty {
+            let expanded = expandTilde(pattern, home: home)
+            guard !isOutOfScope(expanded, home: home) else { continue }
+            for match in expandGlob(expanded) where fileType(match) == S_IFDIR && seen.insert(match).inserted {
+                folders.append(match)
+            }
+        }
+        return folders
+    }
+
+    // MARK: Sessions archived in Claude desktop
+
+    /// What a clean moves whole or not at all: an archived session that nothing else needs, or
+    /// several that share a transcript.
+    struct ArchivedUnit: Equatable, Sendable {
+        /// What each session is made of, in the order it moves: its transcripts and their folders,
+        /// a save of its record cut short (`local_<id>.json.tmp`, which the app would make a
+        /// record again), and the record last. The app lists a transcript no record names as a
+        /// session started in a terminal, so the record may only go once they are gone.
+        let paths: [String]
+        var sessions: Int { paths.filter(isSessionRecord).count }
+    }
+
+    /// Whether `path` is the app's record of a session: `local_<id>.json`.
+    static func isSessionRecord(_ path: String) -> Bool {
+        let name = path.utf8.split(separator: UInt8(ascii: "/")).last ?? path.utf8[...]
+        return name.starts(with: "local_".utf8) && name.reversed().starts(with: ".json".utf8.reversed())
+    }
+
+    /// cdm's `archived_sessions`: the sessions archived in Claude desktop that nothing else
+    /// needs, each whole. `patterns` name the folders of the app's records, one for each account
+    /// and organization; the transcripts a record names are in `claudeFolder`'s projects/.
+    ///
+    /// A session stays when it is pinned, ran on another machine or left files of its own
+    /// (`mayHoldFiles`); when one of its ids is anywhere in the text of a record that is not
+    /// archived or does not parse, in any account, or of a sessions/*.json, which a running
+    /// process keeps; when it may have a transcript where none can be seen; and when the safety
+    /// gate refuses one of its paths, or the Trash is on another volume. The text is searched,
+    /// not the fields, so one that a later version adds can only keep a session. One that stays
+    /// keeps its transcripts, also from another archived session that shares them.
+    ///
+    /// A clean passes the paths it is about to move, and when the scan that found them began, as
+    /// `planned`: a session that gained or lost a transcript since, or went on in one, stays.
+    static func archivedSessions(patterns: [String], claudeFolder: String, home: String, physicalHome: String,
+                                 planned: (paths: Set<String>, since: Date)? = nil) -> [ArchivedUnit] {
+        let folders = matchedFolders(patterns, home: home)
+        let projects = claudeFolder + "/projects"
+        // A transcript that isn't found has aged out, unless it is in a folder that can't be listed,
+        // like a link to a disk that isn't there now.
+        guard !folders.isEmpty, let projectNames = (try? FileManager.default.contentsOfDirectory(atPath: projects))?.sorted() else { return [] }
+        let closed = Set(projectNames.filter { !canList(projects + "/" + $0) })
+        var records: [ArchivedRecord] = []
+        var held = Set<String>()
+        var seen = Set<String>()
+        // What can't be read might name any of them: then nothing is offered.
+        for folder in folders where seen.insert(physicalPath(folder)).inserted {
+            guard let names = names(in: folder) else { return [] }
+            for name in names where isSessionRecord(name) {
+                let path = folder + "/" + name
+                let isRead = autoreleasepool {
+                    guard let data = contents(of: path) else { return false }
+                    if let record = ArchivedRecord(path: path, data: data, closed: closed) {
+                        records.append(record)
+                    } else {
+                        held.formUnion(sessionIDs(in: data))
+                    }
+                    return true
+                }
+                guard isRead else { return [] }
+            }
+        }
+        guard !records.isEmpty, let running = names(in: claudeFolder + "/sessions") else { return [] }
+        for name in running where name.hasSuffix(".json") {
+            guard let data = contents(of: claudeFolder + "/sessions/" + name) else { return [] }
+            held.formUnion(sessionIDs(in: data))
+        }
+
+        // The transcripts, wherever they are: a session can have moved between projects.
+        let ids = Set(records.flatMap(\.ids))
+        var transcripts: [String: [String]] = [:]
+        for project in projectNames where !closed.contains(project) {
+            let folder = projects + "/" + project
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return [] }
+            for name in names.sorted() where ids.contains(sessionID(of: name)) {
+                transcripts[sessionID(of: name), default: []].append(folder + "/" + name)
+            }
+        }
+        if let planned {
+            for path in planned.paths where ids.contains(sessionID(of: path)) && !isUnchanged(path, since: planned.since) {
+                held.insert(sessionID(of: path))
+            }
+        }
+
+        let unseen = unseenFolders(home: home, physicalHome: physicalHome)
+        let trashVolume = (volume(of: trashPath(home: home)) ?? volume(of: home))?.mountPoint
+        var isOnTrashVolume: [String: Bool] = [:]
+        // To another volume a move is a copy and a delete, which can stop half way.
+        func canMove(_ path: String) -> Bool {
+            let folder = (path as NSString).deletingLastPathComponent
+            if isOnTrashVolume[folder] == nil { isOnTrashVolume[folder] = volume(of: folder)?.mountPoint == trashVolume }
+            return planned?.paths.contains(path) != false && isOnTrashVolume[folder] == true
+                && isSafeTarget(path, home: home, physicalHome: physicalHome)
+        }
+        var going: [(ids: [String], paths: [String])] = []
+        for record in records {
+            var paths = record.ids.flatMap { transcripts[$0] ?? [] }
+            let unfinished = record.path + ".tmp"
+            if exists(unfinished) { paths.append(unfinished) }
+            paths.append(record.path)
+            if record.isKept || record.folders.contains(where: { mayHoldFiles($0, unseen: unseen) }) || !paths.allSatisfy(canMove) {
+                held.formUnion(record.ids)
+            } else {
+                going.append((record.ids, paths))
+            }
+        }
+        // Until nothing changes: the one that shares a transcript can come before the one that stays.
+        var count: Int
+        repeat {
+            count = going.count
+            going.removeAll { session in
+                guard session.ids.contains(where: held.contains) else { return false }
+                held.formUnion(session.ids)
+                return true
+            }
+        } while going.count < count
+
+        // With one of two that share a transcript stuck, the other would have taken it along.
+        var earliest = Array(going.indices)
+        func unit(_ index: Int) -> Int {
+            var index = index
+            while earliest[index] != index { index = earliest[index] }
+            return index
+        }
+        var owner: [String: Int] = [:]
+        for (index, session) in going.enumerated() {
+            for path in session.paths {
+                let (mine, other) = (unit(index), unit(owner[path] ?? index))
+                earliest[max(mine, other)] = min(mine, other)
+                owner[path] = index
+            }
+        }
+        var taken = Set<String>()
+        return Dictionary(grouping: going.indices, by: unit).sorted { $0.key < $1.key }.map { _, sessions in
+            ArchivedUnit(paths: sessions.flatMap { going[$0].paths }.filter { taken.insert($0).inserted })
+        }
+    }
+
+    /// The id a transcript, or the folder beside it, is named by.
+    private static func sessionID(of path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        return name.hasSuffix(".jsonl") ? String(name.dropLast(".jsonl".count)) : name
+    }
+
+    /// Whether `path` is there and was last written to before `date`.
+    private static func isUnchanged(_ path: String, since date: Date) -> Bool {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return false }
+        return TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9 <= date.timeIntervalSince1970
+    }
+
+    /// The folder in projects/ where Claude Code keeps the transcripts of a session that ran in
+    /// `path`: the path with a `-` for all but ASCII letters and digits, counted as JavaScript does.
+    static func projectName(for path: String) -> String {
+        String(decoding: path.utf16.map { unit in
+            UInt8(exactly: unit).flatMap { (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) ? $0 : nil } ?? 0x2D
+        }, as: UTF8.self)
+    }
+
+    /// What the cleaner needs of an archived session's record.
+    private struct ArchivedRecord {
+        let path: String
+        /// The transcripts it names, by the four fields the app reads for that.
+        let ids: [String]
+        /// Pinned, from another machine, where its transcript is, or one that ran in a folder whose
+        /// transcripts are in one of `closed`, the project folders that can't be listed.
+        let isKept: Bool
+        /// The worktrees and scratch folders it names, which the app reaches only through it.
+        let folders: Set<String>
+
+        /// nil unless `data` parses and says `"isArchived": true` at its top level: the boolean
+        /// itself, not a 1 and not one further down. Parsing is most of the work, so a record
+        /// without that text, in either of the ways JSON is written, is left at that.
+        init?(path: String, data: Data, closed: Set<String>) {
+            guard [#""isArchived":true"#, #""isArchived": true"#].contains(where: { data.range(of: Data($0.utf8)) != nil }),
+                  let record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let archived = record["isArchived"] as? NSNumber, CFGetTypeID(archived) == CFBooleanGetTypeID(),
+                  archived.boolValue else { return nil }
+            func values(_ field: String) -> [Any] { record[field] as? [Any] ?? record[field].map { [$0] } ?? [] }
+            self.path = path
+            ids = ["cliSessionId", "unarchivedCliSessionId", "priorCliSessionIds", "overflowCliSessionIds"]
+                .flatMap(values).compactMap { $0 as? String }.filter { isLowercaseUUID($0.utf8) }
+            var isKept = ["isStarred", "sshConfig"].contains { field in
+                switch record[field] {
+                case nil, is NSNull: return false
+                case let number as NSNumber: return number.boolValue
+                case let text as String: return !text.isEmpty
+                default: return true
+                }
+            }
+            var folders = Set<String>()
+            for value in ["worktreePath", "worktreeLazy", "keptWorktreeLeftover", "enteredWorktree", "folderWorktrees"].flatMap(values) {
+                let named: [Any?] = (value as? [String: Any]).map { [$0["worktreePath"], $0["path"]] } ?? [value]
+                folders.formUnion(named.compactMap { $0 as? String }.filter { !$0.isEmpty })
+            }
+            // Beside those fields, any path in the record, whatever its field: the app keeps adding some.
+            var pending: [Any] = [record]
+            while let value = pending.popLast() {
+                if let text = value as? String {
+                    if let folder = workFolder(in: text) { folders.insert(folder) }
+                    if !closed.isEmpty, text.hasPrefix("/"), closed.contains(projectName(for: text)) { isKept = true }
+                } else if let list = value as? [Any] {
+                    pending += list
+                } else if let object = value as? [String: Any] {
+                    pending += Array(object.keys) as [Any] + Array(object.values)
+                }
+            }
+            self.folders = folders
+            self.isKept = isKept
+        }
+    }
+
+    /// The scratch folder or worktree a path runs through, the outermost one:
+    /// `…/scratch-workspaces/<account>/<org>/<name>` or `…/.claude/worktrees/<name>`. Not
+    /// `.git/worktrees/<name>`, which git keeps after the worktree is gone.
+    static func workFolder(in path: String) -> String? {
+        guard path.hasPrefix("/"), path.contains("scratch-workspaces/") || path.contains(".claude/worktrees/") else { return nil }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        for (index, part) in parts.enumerated() {
+            let end = part == "scratch-workspaces" ? index + 3 : part == ".claude" && parts.dropFirst(index + 1).first == "worktrees" ? index + 2 : 0
+            if end > 0, end < parts.count, !parts[index...end].contains("") { return parts[...end].joined(separator: "/") }
+        }
+        return nil
+    }
+
+    /// Where a session's worktree or scratch folder is never looked at: the folders macOS guards,
+    /// where even an `lstat` can raise its privacy prompt, and other disks and cloud folders,
+    /// where what is there can look gone.
+    private static func unseenFolders(home: String, physicalHome: String) -> [String] {
+        ["/Volumes"] + (protectedFolders + outOfScopeFolders + ["Library/CloudStorage"]).flatMap { [home + "/" + $0, physicalHome + "/" + $0] }
+    }
+
+    /// Whether a session's worktree or scratch folder may still have something in it: true too when
+    /// that can't be told, false only for a folder that is gone or empty.
+    private static func mayHoldFiles(_ folder: String, unseen: [String]) -> Bool {
+        switch MacTweaksBackground.lookUp(folder, guarded: unseen) {
+        case .missing: return false
+        case .unknown: return true
+        case .found(let path, _): return (try? FileManager.default.contentsOfDirectory(atPath: path))?.isEmpty != true
+        }
+    }
+
+    /// A session id as Claude Code and Claude desktop write them: a lower-case UUID.
+    static func isLowercaseUUID<Text: Collection>(_ text: Text) -> Bool where Text.Element == UInt8 {
+        text.count == 36 && text.enumerated().allSatisfy { offset, byte in
+            [8, 13, 18, 23].contains(offset) ? byte == 0x2D : (0x30...0x39).contains(byte) || (0x61...0x66).contains(byte)
+        }
+    }
+
+    /// Every session id in a file's text, wherever it stands.
+    static func sessionIDs(in data: Data) -> Set<String> {
+        data.withUnsafeBytes { bytes in
+            var ids = Set<String>()
+            for start in stride(from: 0, through: bytes.count - 36, by: 1) where bytes[start + 8] == 0x2D && bytes[start + 13] == 0x2D {
+                let text = bytes[start..<start + 36]
+                if isLowercaseUUID(text) { ids.insert(String(decoding: text, as: UTF8.self)) }
+            }
+            return ids
+        }
+    }
+
+    /// The names in a folder, sorted: none when it isn't there or isn't this account's to read,
+    /// so not the app's either; nil when that can't be told, as in a folder macOS guards.
+    private static func names(in folder: String) -> [String]? {
+        guard canList(folder) else { return [ENOENT, ENOTDIR, EACCES].contains(errno) ? [] : nil }
+        return (try? FileManager.default.contentsOfDirectory(atPath: folder))?.sorted()
+    }
+
+    /// Whether a folder can be listed; `errno` says why not.
+    private static func canList(_ folder: String) -> Bool {
+        guard let dir = opendir(folder) else { return false }
+        closedir(dir)
+        return true
+    }
+
+    /// What a file holds, by the same rule: nothing when it is gone, isn't a file or isn't this
+    /// account's to read; nil when that can't be told.
+    private static func contents(of path: String) -> Data? {
+        // O_NONBLOCK: a FIFO would wait for a writer.
+        let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return [ENOENT, ENOTDIR, EACCES].contains(errno) ? Data() : nil }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return Data() }
+        return try? file.readToEnd() ?? Data()
+    }
+
+    /// Where `path` goes in `folder`, its real place below the home folder kept: with `~/.claude`
+    /// a symlink, that is where the way back puts it, whatever has become of the link.
+    static func destination(of path: String, in folder: String, physicalHome: String) -> String {
+        let parent = physicalPath((path as NSString).deletingLastPathComponent)
+        return folder + parent.dropFirst(physicalHome.count) + "/" + (path as NSString).lastPathComponent
+    }
+
+    /// Moves a file or folder to `destination`, making the folders on the way, for this account
+    /// alone. Never over something that is there already.
+    static func move(_ path: String, to destination: String) throws {
+        try FileManager.default.createDirectory(atPath: (destination as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.moveItem(atPath: path, toPath: destination)
+    }
+
+    /// Removes `folder` and the ones it is in, up to `top`, as far as they are empty.
+    static func removeEmptyFolders(from folder: String, upTo top: String) {
+        var folder = folder
+        while folder == top || folder.hasPrefix(top + "/"), rmdir(folder) == 0 { folder = (folder as NSString).deletingLastPathComponent }
     }
 
     /// The lines of a small text file, each without its trailing `\r`.

@@ -1,6 +1,6 @@
 {
   "title": "Developer caches & build artifacts",
-  "_comment": "Regenerable caches created by developer tools. method: rm = delete permanently, rmforce = chmod +w then delete (for read-only caches like Go modules & Cargo sources). Paths may use ~ and * globs, and may start with @cache/, @temp/ or @boot-temp/ for this user's own C, T and X under /private/var/folders (docs/DESIGN.md#user-folder). default:true = pre-selected. Rule of thumb for default: true means 'costs a rebuild or a small re-download'; false means 'costs a large re-download, or the data may not regenerate on its own' — and anything that removes installed software is false. A 'kind' works out its offer in the script and takes its globs from 'images' or 'candidates', never 'paths', so a cdm too old to know the kind offers nothing: android-images (system images no AVD boots), android-idle-images (images only AVDs idle for 'idleDays' boot, one row each), older-versions (each glob is one family of versions; all but the newest), rust-toolchains (toolchains other than the default and stable, removed with 'rustup toolchain uninstall'), rust-docs (each toolchain's installed rust-docs component, removed with 'rustup component remove rust-docs'), claude-transcripts (Claude Code sessions untouched for 'idleDays', always to the Trash and never pre-selected). See docs/DESIGN.md.",
+  "_comment": "Regenerable caches created by developer tools. method: rm = delete permanently, rmforce = chmod +w then delete (for read-only caches like Go modules & Cargo sources). Paths may use ~ and * globs, and may start with @cache/, @temp/ or @boot-temp/ for this user's own C, T and X under /private/var/folders (docs/DESIGN.md#user-folder), or with @rustup/ for the rustup home RUSTUP_HOME names, which the rust kinds reach even outside your home folder, through rustup only (docs/DESIGN.md#rustup-home). default:true = pre-selected. Rule of thumb for default: true means 'costs a rebuild or a small re-download'; false means 'costs a large re-download, or the data may not regenerate on its own' — and anything that removes installed software is false. A 'kind' works out its offer in the script and takes its globs from 'images' or 'candidates', never 'paths', so a cdm too old to know the kind offers nothing: android-images (system images no AVD boots), android-idle-images (images only AVDs idle for 'idleDays' boot, one row each), older-versions (each glob is one family of versions; all but the newest), rust-toolchains (toolchains other than the default and stable, removed with 'rustup toolchain uninstall'), rust-docs (each toolchain's installed rust-docs component, removed with 'rustup component remove rust-docs'), claude-archived (sessions archived in Claude desktop, read from its records in the candidate folders) and claude-transcripts (Claude Code sessions untouched for 'idleDays', less those the claude-archived rule above it offers) — both always to the Trash and never pre-selected. See docs/DESIGN.md.",
   "categories": [
     {
       "icon": "🔨",
@@ -192,7 +192,8 @@
       "default": false,
       "desc": "An installed toolchain that is neither your default nor stable (GBs each) — removed with 'rustup toolchain uninstall'; rustup downloads it again if a project asks for it.",
       "candidates": [
-        "~/.rustup/toolchains/*"
+        "~/.rustup/toolchains/*",
+        "@rustup/toolchains/*"
       ]
     },
     {
@@ -203,7 +204,8 @@
       "default": false,
       "desc": "The rust-docs component of each toolchain (~0.9 GB apiece) that 'rustup doc' opens offline — removed with 'rustup component remove rust-docs'; 'rustup component add rust-docs' brings it back.",
       "candidates": [
-        "~/.rustup/toolchains/*"
+        "~/.rustup/toolchains/*",
+        "@rustup/toolchains/*"
       ]
     },
     {
@@ -399,6 +401,18 @@
       "paths": [
         "~/Library/Caches/claude-cli-nodejs",
         "~/.cache/opencode"
+      ]
+    },
+    {
+      "kind": "claude-archived",
+      "icon": "📦",
+      "name": "Archived Claude sessions",
+      "method": "trash",
+      "default": false,
+      "procs": ["Claude"],
+      "desc": "Sessions archived in Claude desktop, by hand or automatically — its record of each, with the transcript and subagent & tool-output files — moved to one folder in the Trash. Quit Claude first: it reads its session list when it starts. Kept: a pinned or running session, one an open session still uses, and one with a worktree or scratch files of its own.",
+      "candidates": [
+        "~/Library/Application Support/Claude/claude-code-sessions/*/*"
       ]
     },
     {

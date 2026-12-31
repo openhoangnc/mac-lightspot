@@ -396,6 +396,7 @@ final class CleanerRun {
         env.bundledRules = URL(fileURLWithPath: FileManager.default.currentDirectoryPath + "/Resources/cdm-rules")
         env.fetchRemoteRules = { $0(nil) }
         env.moveToTrash = { _ in throw CocoaError(.featureUnsupported) }
+        env.moveSessionFile = { _, _ in throw CocoaError(.featureUnsupported) }
         return env
     }
 

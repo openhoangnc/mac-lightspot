@@ -169,13 +169,9 @@
       "desc": "The Linux VM image Claude desktop runs Cowork / local agent sessions in (~10 GB unpacked) — re-downloaded (~1.2 GB) the next time you use them. Your VM session data (sessiondata.img) is kept.",
       "paths": [
         "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/rootfs.img",
-        "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/.rootfs.img.origin",
         "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/vmlinuz",
-        "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/.vmlinuz.origin",
         "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/initrd",
-        "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/.initrd.origin",
         "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/initrd-micro",
-        "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/.initrd-micro.origin",
         "~/Library/Application Support/Claude/vm_bundles/claudevm.bundle/*.partial",
         "~/Library/Application Support/Claude/vm_bundles/.wvm-tmp-*"
       ]

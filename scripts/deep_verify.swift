@@ -412,6 +412,40 @@ struct DeepVerifier {
             check("Each of the \(multiPath.count) categories with several paths measures what one du over them prints", unlikeDu.isEmpty)
             for line in unlikeDu { print("     \(line)") }
 
+            // The sessions archived in Claude desktop, read again here without the engine's own
+            // rules: the row may hold nothing that an open or running session names.
+            let claude = CleanDevMacEngine.claudeFolder(home: cdmHome, environment: ProcessInfo.processInfo.environment)
+            let archivedPatterns = rules.rules.filter { $0.kind == .claudeArchived }.flatMap(\.patterns)
+            let archivedStarted = Date()
+            let archived = CleanDevMacEngine.archivedSessions(patterns: archivedPatterns, claudeFolder: claude, home: cdmHome, physicalHome: physicalHome)
+            let archivedSeconds = Date().timeIntervalSince(archivedStarted)
+            func matches(_ pattern: String) -> [String] { CleanDevMacEngine.expandGlob(CleanDevMacEngine.expandTilde(pattern, home: cdmHome)) }
+            var recordsOf: (archived: Set<String>, open: [String]) = ([], [])
+            for path in archivedPatterns.flatMap({ matches($0 + "/local_*.json") }) {
+                let record = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))) as? [String: Any]
+                if record?["isArchived"] as? Bool == true, record?["isStarred"] as? Bool != true {
+                    recordsOf.archived.insert(path)
+                } else {
+                    recordsOf.open.append(path)
+                }
+            }
+            print("Archived Claude sessions: \(archived.reduce(0) { $0 + $1.sessions }) offered, of \(recordsOf.archived.count) archived and \(recordsOf.open.count) other records, in \(String(format: "%.1f", archivedSeconds)) s")
+            check("Archived sessions are read within ten seconds", archivedSeconds < 10)
+            check("Each one offered ends with a record that is archived and not pinned", archived.allSatisfy { unit in
+                CleanDevMacEngine.isSessionRecord(unit.paths.last ?? "")
+                    && unit.paths.filter(CleanDevMacEngine.isSessionRecord).allSatisfy(recordsOf.archived.contains)
+            })
+            let theirIDs = Set(archived.flatMap(\.paths).filter { !$0.hasSuffix(".tmp") && !CleanDevMacEngine.isSessionRecord($0) }
+                .map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension })
+            let named = (recordsOf.open + matches(claude + "/sessions/*.json")).filter { path in
+                let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+                return theirIDs.contains { text.contains($0) }
+            }
+            check("...and no open or running session names its transcripts", named.isEmpty)
+            let sessionRows = scan.entries.filter { [.claudeArchived, .claudeTranscripts].contains($0.rule.kind) }
+            check("Claude sessions are offered once, for the Trash, never ticked", sessionRows.allSatisfy { $0.rule.method == .trash && !$0.rule.isDefault }
+                  && Set(sessionRows.flatMap(\.paths)).count == sessionRows.reduce(0) { $0 + $1.paths.count })
+
             // The repo scan, read-only: what it would offer from the real home folder.
             if let git = CleanDevMacProjects.gitExecutable(), !rules.projects.isEmpty {
                 let repoStarted = Date()

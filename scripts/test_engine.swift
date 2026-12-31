@@ -214,6 +214,7 @@ struct TestRunner {
         testCleanDevMacEngine()
         testCleanDevMacUserFolder()
         testCleanDevMacProvider()
+        testCleanDevMacArchivedSessions()
         testToolInstallers()
         testMacTweaks()
         testCleanDevMacRepoScan()
@@ -3763,6 +3764,12 @@ struct TestRunner {
         assertEqual(transcripts?.idleDays, 30, "...go by 30 days")
         assertEqual(transcripts?.method, .trash, "...go to the Trash")
         assertEqual(transcripts?.isDefault, false, "...and are never ticked")
+        let archived = rule("Archived Claude sessions")
+        assertEqual(archived?.kind, .claudeArchived, "The sessions archived in Claude desktop keep their kind")
+        assertEqual(archived?.patterns, ["~/Library/Application Support/Claude/claude-code-sessions/*/*"], "...from `candidates`")
+        assertEqual(archived?.method, .trash, "...go to the Trash")
+        assertEqual(archived?.isDefault, false, "...are never ticked")
+        assertEqual(archived?.procs, ["Claude"], "...and name the app to quit first")
         assertEqual(rule("PlatformIO platforms & toolchains")?.isDefault, false, "Installed toolchains are opt-in")
         assertTrue(bundled.rules.allSatisfy { $0.patterns.allSatisfy { pattern in
             pattern.hasPrefix("~/") || CleanDevMacEngine.userFolderTokens.contains { pattern.hasPrefix($0.token) }
@@ -3839,12 +3846,15 @@ struct TestRunner {
           {"name": "Idle, bad age", "kind": "android-idle-images", "idleDays": 6.5, "images": ["~/img/*"]},
           {"name": "Talks", "kind": "claude-transcripts", "method": "rm", "default": true, "idleDays": 30, "candidates": ["~/.claude/projects/*"]},
           {"name": "Talks, no age", "kind": "claude-transcripts", "method": "trash", "idleDays": -1, "candidates": ["~/p/*"]},
-          {"name": "Rust", "kind": "rust-toolchains", "method": "rustup", "candidates": ["~/.rustup/toolchains/*"]}
+          {"name": "Rust", "kind": "rust-toolchains", "method": "rustup", "candidates": ["~/.rustup/toolchains/*"]},
+          {"name": "Archived", "kind": "claude-archived", "method": "rm", "default": true, "procs": ["Claude"], "paths": ["~/all"], "candidates": ["~/app/*/*"]},
+          {"name": "Archived, a method of its own", "kind": "claude-archived", "method": "sessions", "candidates": ["~/app/*/*"]},
+          {"name": "Later", "kind": "some-future-kind", "method": "trash", "candidates": ["~/app/*/*"]}
         ]}
         """.utf8)
         let parsedKinds = CleanDevMacRules.parsePatternFile(kinds)
-        assertEqual(parsedKinds?.rules.map(\.name), ["Older", "Idle", "Idle, as text", "Talks"],
-                    "An idle kind without a whole number of days, 0 or more, offers nothing")
+        assertEqual(parsedKinds?.rules.map(\.name), ["Older", "Idle", "Idle, as text", "Talks", "Archived", "Archived, a method of its own"],
+                    "An idle kind without a whole number of days, 0 or more, offers nothing, and nor does an unknown kind with only `candidates`")
         assertEqual(parsedKinds?.rules[0].kind, .olderVersions, "older-versions is read")
         assertEqual(parsedKinds?.rules[0].patterns, ["~/sdk/build-tools/*"], "...from `candidates`, never `paths`")
         assertEqual(parsedKinds?.rules[1].patterns, ["~/img/*"], "android-idle-images is read from `images`")
@@ -3852,6 +3862,13 @@ struct TestRunner {
         assertEqual(parsedKinds?.rules[2].idleDays, 7, "An age written as digits is read, as cdm reads it")
         assertEqual(parsedKinds?.rules[3].method, .trash, "Transcripts go to the Trash, whatever the rule says")
         assertEqual(parsedKinds?.rules[3].isDefault, false, "...and are never ticked, whatever the rule says")
+        for archived in parsedKinds?.rules.suffix(2) ?? [] {
+            assertEqual(archived.kind, .claudeArchived, "claude-archived is read")
+            assertEqual(archived.patterns, ["~/app/*/*"], "...from `candidates`, never `paths`")
+            assertEqual(archived.method, .trash, "...for the Trash, whatever the rule says")
+            assertEqual(archived.isDefault, false, "...and never ticked, whatever the rule says")
+        }
+        assertEqual(parsedKinds?.rules[4].procs, ["Claude"], "...naming the app to quit")
         assertEqual(parsedKinds?.terminalOnly, ["Rust"], "rust-toolchains is left to cdm, which removes them with rustup")
         assertTrue(parsedKinds?.rules.allSatisfy { $0.patterns != ["~/all"] } == true, "No new kind ever reads `paths`")
 
@@ -4830,6 +4847,21 @@ struct TestRunner {
         assertEqual(refused.problems, ["Skipped (unsafe): /etc/hosts"], "A path outside home is refused at clean time too")
         assertEqual(refused.freedKB, 0, "...and frees nothing")
 
+        // Emptying the Trash comes first, wherever its row stands (cdm's clean_order): after a row
+        // that moves things there, it would erase them for good in the run that calls them
+        // recoverable.
+        try? fm.removeItem(atPath: home + "/.Trash/small")
+        make("small/blob", bytes: 40_000)
+        assertTrue(fm.fileExists(atPath: home + "/.Trash/old"), "Something is in the Trash before the clean")
+        let trashLast = provider.performClean([scan.entries[1], scan.entries[2]])
+        assertTrue(!fm.fileExists(atPath: home + "/.Trash/old"), "Emptying the Trash erases what it held before the clean")
+        assertTrue(fm.fileExists(atPath: home + "/.Trash/small/blob"), "...and never what the same clean moved there")
+        assertTrue(trashLast.movedToTrash && trashLast.problems.isEmpty, "...as the receipt says")
+        let trashLog = (try? String(contentsOfFile: home + "/.cleandevmac/clean.log", encoding: .utf8)) ?? ""
+        assertTrue(trashLog.contains("▸ Trash\n  Trash emptied.\n▸ Small\n  trashed: ~/small\n"), "...and the log, in the order it happened")
+        make(".Trash/old", bytes: 8_000)
+        try? fm.removeItem(atPath: home + "/.Trash/small")
+
         // 4. The state machine behind the overlay: scan, a recent scan stands, clean, rescan.
         make("big/blob", bytes: 400_000)
         make("shared/blob", bytes: 100_000)
@@ -4900,6 +4932,553 @@ struct TestRunner {
         assertTrue(CleanDevMacProvider.subtitle(for: snapshot).hasPrefix("Nothing to reclaim"), "A clean Mac says so")
 
         print("✅ CleanDevMacProvider passed all tests!\n")
+    }
+
+    // MARK: - Test 37b: Sessions archived in Claude desktop
+
+    /// cdm's tests/test_claude_archived.sh, case by case, with its session numbers, then what only
+    /// Lightspot does. A session does not regenerate, so most of it is about what must stay.
+    static func testCleanDevMacArchivedSessions() {
+        print("Testing CleanDevMac archived Claude sessions...")
+        let fm = FileManager.default
+        let root = NSTemporaryDirectory() + "lightspot-cdm-archived-\(getpid())"
+        try? fm.removeItem(atPath: root)
+        let home = root + "/home"
+        try? fm.createDirectory(atPath: home, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: root) }
+        let physicalHome = CleanDevMacEngine.physicalPath(home)
+        let app = home + "/Library/Application Support/Claude"
+        let org = app + "/claude-code-sessions/acct-a/org-a", otherOrg = app + "/claude-code-sessions/acct-b/org-b"
+        let scratch = app + "/scratch-workspaces/acct-a/org-a"
+        let claude = home + "/.claude"
+        let inApp = claude + "/projects/-Users-me-app", inBlog = claude + "/projects/-Users-me-blog"
+        let patterns = ["~/Library/Application Support/Claude/claude-code-sessions/*/*"]
+
+        @discardableResult
+        func write(_ path: String, _ text: String = "x") -> String {
+            try? fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            fm.createFile(atPath: path, contents: Data(text.utf8))
+            return path
+        }
+        func mode(_ path: String, _ mode: Int) { try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: path) }
+        /// A transcript's id, and session `n`'s record, whose own id is another one, as in the app.
+        func id(_ n: Int) -> String { String(format: "%08d-0000-4000-8000-%012d", n, n) }
+        func record(_ n: Int, in folder: String? = nil) -> String { (folder ?? org) + "/local_\(id(9000 + n)).json" }
+        func session(_ n: Int, _ fields: String = "", archived: String = "true", in folder: String? = nil) {
+            write(record(n, in: folder), """
+                {"sessionId":"local_\(id(9000 + n))","cliSessionId":"\(id(n))","cwd":"/Users/me/app","title":"Session \(n)"\(fields),"isArchived":\(archived)}
+                """)
+        }
+        /// A transcript with its folder of subagent files, and what the two are.
+        @discardableResult
+        func transcript(_ n: Int, in folder: String? = nil) -> [String] {
+            let path = (folder ?? inApp) + "/" + id(n)
+            write(path + "/subagents/agent-a.jsonl", "agent \(n)")
+            write(path + ".jsonl", "transcript \(n)")
+            return [path, path + ".jsonl"]
+        }
+        /// A folder with work in it.
+        @discardableResult
+        func work(_ folder: String) -> String {
+            write(folder + "/work", "work")
+            return folder
+        }
+        func offered(_ planned: Set<String>? = nil, claudeFolder: String? = nil, patterns other: [String]? = nil) -> [CleanDevMacEngine.ArchivedUnit] {
+            CleanDevMacEngine.archivedSessions(patterns: other ?? patterns, claudeFolder: claudeFolder ?? claude,
+                                               home: home, physicalHome: physicalHome, planned: planned.map { ($0, Date()) })
+        }
+
+        // 1. What the scan offers: cdm's own sessions, by cdm's own numbers.
+        session(1, #","isStarred":false"#); transcript(1)                       // archived, all there...
+        try? fm.copyItem(atPath: record(1), toPath: record(1) + ".tmp")          // ...with a copy a save left half way
+        // Its transcript aged out long ago, and what else it names is not a session's id.
+        let short = String(id(2).dropLast())
+        session(2, #","priorCliSessionIds":["memory","\#(short)",""]"#); write(inApp + "/\(short).jsonl")
+        session(3, #","parent":{"isArchived":true}"#, archived: "false"); transcript(3)  // open, whatever it holds inside
+        session(4); transcript(4)                                                // archived here, in use from another account
+        session(5, #","priorCliSessionIds":["\#(id(4))"]"#, archived: "false", in: otherOrg); transcript(5)
+        session(6); transcript(6)                                                // archived, and running
+        write(claude + "/sessions/77.json", #"{"pid":77,"sessionId":"\#(id(6))"}"#)
+        session(7); transcript(7)                                                // a record cut short names it
+        write(record(70), #"{"sessionId":"local_x","cliSessionId":"\#(id(7))","isArch"#)
+        session(8, #","priorCliSessionIds":["\#(id(18))"],"overflowCliSessionIds":["\#(id(28))"],"unarchivedCliSessionId":"\#(id(38))""#)
+        transcript(8)                                                            // one session, four transcripts
+        for n in [18, 28, 38] { transcript(n, in: inBlog) }
+        session(9, #","worktreePath":"\#(work(home + "/wt/live"))""#); transcript(9)     // its worktree is still there
+        work(home + "/repo/.git/worktrees/gone")                                 // its worktree is gone, git's note of it is not
+        session(10, #","worktreePath":"\#(home)/wt/gone","gitAnchors":[{"gitDir":"\#(home)/repo/.git/worktrees/gone"}]"#); transcript(10)
+        write(scratch + "/scratch-2026-01-01-aaaaaa/notes.md")
+        session(11, #","originCwd":"\#(scratch)/scratch-2026-01-01-aaaaaa/sub""#); transcript(11)     // files of its own
+        try? fm.createDirectory(atPath: scratch + "/scratch-2026-01-02-bbbbbb", withIntermediateDirectories: true)
+        session(12, #","originCwd":"\#(scratch)/scratch-2026-01-02-bbbbbb""#, archived: " true"); transcript(12)   // an empty folder
+        session(13, #","sshConfig":{"sshHost":"box"}"#); transcript(13)          // its transcript is on another machine
+        // Pinned, one that went on from it, and one that went on from that; twice, the other way round.
+        session(14, #","isStarred":true"#); session(33, #","isStarred":true"#)
+        for (n, prior) in [(16, 14), (19, 16), (32, 33), (31, 32)] { session(n, #","priorCliSessionIds":["\#(id(prior))"]"#) }
+        for n in [14, 16, 19, 31, 32, 33] { transcript(n) }
+        session(15, #","title":"Esc \u001b[41m and\nnewline","priorCliSessionIds":["\#(id(1))"]"#)
+        transcript(15); transcript(15, in: inBlog)                               // in two projects, and it went on from 1
+        // Work each of these left behind, named by a field of its own.
+        session(20, #","keptWorktreeLeftover":{"path":"\#(work(home + "/wt/20"))"}"#)
+        session(21, #","enteredWorktree":{"path":"\#(work(home + "/wt/21"))"}"#)
+        session(22, #","folderWorktrees":[{"worktreePath":"\#(work(home + "/wt/22"))"}]"#)
+        session(23, #","worktreeLazy":{"path":"\#(work(home + "/wt/23"))"}"#)
+        session(24, #","folderPlace":{"cwd":"\#(work(home + "/repo/.claude/worktrees/calm-owl"))/app"}"#)
+        session(25, #","scratchCarried":{"from":["\#(work(scratch + "/scratch-2026-01-03-cccccc"))"]}"#)
+        let unreadable = work(scratch + "/scratch-2026-01-04-dddddd")
+        session(26, #","originCwd":"\#(unreadable)""#)
+        for n in 20...26 { transcript(n) }
+        mode(unreadable, 0o000)
+        write(inApp + "/memory/MEMORY.md", "note")
+        // Beside the records, and none of them one.
+        write(org + "/archived-sessions.idx", #"{"v":1,"archived":["local_\#(id(9001))"]}"#)
+        write(org + "/deleted_" + id(9099), "1780000000000")
+        write(org + "/scheduled-tasks.json", #"{"isArchived":true}"#)
+        write(record(3) + ".tmp", #"{"isArchived":true}"#)
+        // A project folder whose name is two lines: its first line is another folder, not to be moved.
+        let odd = transcript(1, in: claude + "/projects/-odd\nname")
+        write(claude + "/projects/-odd/keep")
+
+        // Lightspot's own: what else must count as named, or as not archived.
+        session(40); session(41, #","laterField":{"ids":["\#(id(40))"]}"#, archived: "false")   // a field of a later version
+        session(42)                                                              // a record cut inside a character
+        fm.createFile(atPath: record(43), contents: Data(#"{"cliSessionId":"\#(id(42))","title":"caf"#.utf8) + [0xC3])
+        // Not the boolean, in one that has it further down.
+        for (n, value) in [(44, "1"), (45, #""true""#)] { session(n, #","parent":{"isArchived":true}"#, archived: value) }
+        session(46)                                                              // a process's file, whatever its field
+        write(claude + "/sessions/78.json", #"{"pid":78,"resumedFrom":"\#(id(46))"}"#)
+        session(47, #","worktreePath":"\#(home)/Documents/app/.claude/worktrees/gone""#)  // where macOS would ask
+        session(50, #","folderPermissions":{"\#(work(home + "/repo/.claude/worktrees/keen-fox"))":"allow"}"#)   // a path that is a key
+        for n in [40, 42, 44, 45, 46, 47, 50] { transcript(n) }
+        try? fm.createDirectory(atPath: root + "/outside", withIntermediateDirectories: true)
+        try? fm.createSymbolicLink(atPath: claude + "/projects/-linked", withDestinationPath: root + "/outside")
+        session(48); let refused = transcript(48, in: claude + "/projects/-linked")   // the gate refuses its transcript...
+        session(49, #","priorCliSessionIds":["\#(id(48))"]"#); transcript(49)     // ...which this one shares
+
+        func files(_ numbers: [Int], in folder: String? = nil) -> [String] {
+            numbers.flatMap { [(folder ?? inApp) + "/" + id($0), (folder ?? inApp) + "/" + id($0) + ".jsonl"] }
+        }
+        // 1 and 15 share a transcript, so they go together.
+        let whole = [
+            files([1]) + odd + [record(1) + ".tmp", record(1)] + files([15]) + files([15], in: inBlog) + [record(15)],
+            [record(2)],
+            files([8]) + files([38, 18, 28], in: inBlog) + [record(8)],
+            files([10]) + [record(10)],
+            files([12]) + [record(12)],
+        ]
+        let sessions = offered()
+        assertEqual(sessions.map(\.paths), whole, "Every archived session nothing needs, whole, its record last, and nothing else")
+        assertEqual(sessions.map(\.sessions), [2, 1, 1, 1, 1], "...six of them")
+        let paths = Set(sessions.flatMap(\.paths))
+        for (n, why) in [
+            (3, "an open session"), (4, "one an open record in another account names"), (6, "a running session"),
+            (7, "one a record that does not parse names"), (9, "one whose worktree is still there"),
+            (20, "one whose worktree the app could not remove"), (21, "one that went into a worktree by itself"),
+            (22, "one with a worktree of its second folder"), (23, "one whose worktree was made after it started"),
+            (24, "one that worked below .claude/worktrees"), (11, "one with files in its scratch folder"),
+            (25, "one that left files in a scratch folder"), (26, "one whose scratch folder cannot be read"),
+            (13, "one that ran on another machine"), (14, "a pinned one"), (16, "one that shares a pinned one's transcript"),
+            (19, "one that shares a transcript with that"), (33, "another pinned one"), (32, "one that shares its transcript"),
+            (31, "one that shares a transcript with that, read the other way round"),
+            (40, "one an open record names in a field Lightspot doesn't know"), (42, "one a record cut inside a character names"),
+            (44, "one whose isArchived is a 1"), (45, "one whose isArchived is text"), (46, "one a process's file names, whatever the field"),
+            (47, "one whose worktree is where macOS would ask before Lightspot looks"), (50, "one whose worktree is a key of its record"),
+            (48, "one with a transcript the safety gate refuses"), (49, "one that shares that transcript"),
+        ] {
+            assertTrue(!paths.contains(record(n)) && !files([n]).contains(where: paths.contains), "Kept: \(why)")
+        }
+        assertTrue(!refused.contains(where: paths.contains), "...and nothing behind a link out of the home is offered")
+        mode(unreadable, 0o700)
+
+        // The transcripts are in the folder Claude Code is told to use.
+        let elsewhere = transcript(2, in: home + "/alt/projects/x")
+        assertEqual(offered(claudeFolder: home + "/alt").first { $0.paths.last == record(2) }?.paths, elsewhere + [record(2)],
+                    "Another config folder: its transcripts")
+        assertEqual(offered(patterns: ["~/nowhere/*/*"]).count, 0, "No Claude desktop: nothing")
+
+        // What can't be told might name any of them: a link that leads to itself stands in for a file
+        // macOS won't open. What isn't a file, or isn't this account's to read, names nothing.
+        for path in [org + "/local_loop.json", claude + "/sessions/loop.json"] {
+            try? fm.createSymbolicLink(atPath: path, withDestinationPath: path)
+            assertEqual(offered().count, 0, "Nothing is offered while \((path as NSString).lastPathComponent) can't be read")
+            try? fm.removeItem(atPath: path)
+        }
+        for path in [org + "/local_fifo.json", claude + "/sessions/fifo.json"] { mkfifo(path, 0o600) }
+        write(claude + "/projects/.DS_Store")
+        let locked = claude + "/projects/-locked"
+        write(locked + "/notes")
+        mode(locked, 0o000)
+        assertEqual(offered(), sessions, "A FIFO, a stray file and a folder of another account's change nothing, and are not waited for")
+        mode(locked, 0o700)
+        for path in [org + "/local_fifo.json", claude + "/sessions/fifo.json", claude + "/projects/.DS_Store", locked] { try? fm.removeItem(atPath: path) }
+        // The same for the folder of the running processes' files and for one of records.
+        let running = claude + "/sessions", closedOrg = app + "/claude-code-sessions/acct-c/org-c"
+        try? fm.moveItem(atPath: running, toPath: running + "-aside")
+        try? fm.createSymbolicLink(atPath: running, withDestinationPath: running)
+        assertEqual(offered().count, 0, "Nothing is offered while the folder of the running processes can't be read")
+        try? fm.removeItem(atPath: running)
+        write(running)
+        write(record(80, in: closedOrg))
+        mode(closedOrg, 0o000)
+        assertEqual(Set(offered().compactMap(\.paths.last)), Set((sessions.compactMap(\.paths.last) + [record(6), record(46)])),
+                    "With a file in its place nothing runs, and a folder of records that isn't this account's to read names nothing")
+        mode(closedOrg, 0o700)
+        for path in [running, (closedOrg as NSString).deletingLastPathComponent] { try? fm.removeItem(atPath: path) }
+        try? fm.moveItem(atPath: running + "-aside", toPath: running)
+        assertEqual(offered(), sessions, "All as before")
+
+        // The clean's second look: only what is in the plan too, and a session whole or not at all.
+        assertEqual(offered(paths), sessions, "Nothing changed: the same sessions")
+        assertEqual(offered(paths.subtracting([record(10)])).map { $0.paths.last }, [15, 2, 8, 12].map { record($0) }, "One the plan doesn't hold stays")
+        for new in [files([1])[1], record(1) + ".tmp"] {
+            assertEqual(offered(paths.subtracting([new])).map { $0.paths.last }, [2, 8, 10, 12].map { record($0) },
+                        "One with a transcript, or a save cut short, that is new since the plan stays whole, with the one that shares it")
+        }
+
+        for (path, folder) in [
+            ("/a/scratch-workspaces/x/y/one/sub/file", "/a/scratch-workspaces/x/y/one"), ("/a/scratch-workspaces/x/y", nil),
+            ("/r/.claude/worktrees/owl", "/r/.claude/worktrees/owl"), ("/r/.claude/worktrees/owl/.claude/worktrees/in", "/r/.claude/worktrees/owl"),
+            ("/r/.claude/worktrees/", nil), ("/r/.git/worktrees/owl", nil), ("/r/worktrees/owl", nil), ("see /r/.claude/worktrees/owl", nil),
+        ] {
+            assertEqual(CleanDevMacEngine.workFolder(in: path), folder, "The worktree or scratch folder in \(path)")
+        }
+        // Claude Code's own replace(/[^a-zA-Z0-9]/g, "-"): an emoji is two characters to JavaScript.
+        assertEqual(CleanDevMacEngine.projectName(for: "/Users/me/\u{E1}pp_2.0 \u{1F642}Z"), "-Users-me--pp-2-0---Z", "The project folder of a path")
+        assertEqual(CleanDevMacEngine.sessionIDs(in: Data("0\(id(1))0 \(id(2).uppercased().replacingOccurrences(of: "0", with: "A")) \(id(3).dropLast())".utf8)), [id(1)],
+                    "An id is found inside other text; upper case and one cut short are not ids")
+
+        // 2. The row, through the provider.
+        func environment(_ home: String, moving: Bool = true) -> CleanDevMacProvider.Environment {
+            var environment = CleanDevMacProvider.Environment(
+                home: home, bundledRules: bundledCdmRules, processEnvironment: [:], fetchRemoteRules: { $0(nil) },
+                moveToTrash: { url in try FileManager.default.moveItem(atPath: url.path, toPath: home + "/.Trash/" + url.lastPathComponent) }
+            )
+            if moving { environment.moveSessionFile = { try CleanDevMacEngine.move($0, to: $1) } }
+            return environment
+        }
+        let archivedRule = CleanDevMacRule(kind: .claudeArchived, icon: "📦", name: "Archived", desc: "D.", method: .trash, isDefault: false,
+                                           patterns: patterns, procs: ["Claude"])
+        let oldRule = CleanDevMacRule(kind: .claudeTranscripts, icon: "💬", name: "Old", desc: "T.", method: .trash, isDefault: false,
+                                      patterns: ["~/.claude/projects/*"], procs: [], idleDays: 30)
+        let trashRule = CleanDevMacRule(kind: .paths, icon: "🗑", name: "Trash", desc: "", method: .emptytrash, isDefault: false,
+                                        patterns: ["~/.Trash"], procs: [])
+        func ruleSet(_ rules: [CleanDevMacRule]) -> CleanDevMacRuleSet { CleanDevMacRuleSet(rules: rules, terminalOnly: [], source: .bundled) }
+        let provider = CleanDevMacProvider(environment: environment(home))
+        for n in [1, 3, 4] {
+            try? fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -45 * 86_400)], ofItemAtPath: inApp + "/\(id(n)).jsonl")
+        }
+        for rules in [[archivedRule, oldRule], [oldRule, archivedRule]] {
+            let entries = provider.scanEntries(ruleSet(rules)).entries
+            let row = entries.first { $0.rule.name == "Archived" }
+            assertEqual(row?.paths, sessions.flatMap(\.paths), "One row holds them all")
+            assertEqual(row?.rule.desc, "6 sessions. D.", "...counted by session")
+            assertEqual(row.map { Set($0.methods) }, [.trash], "...for the Trash")
+            assertEqual(row?.rule.isDefault, false, "...unticked")
+            assertEqual(CleanDevMacProvider.runningApps(for: [row].compactMap { $0 }, running: ["Claude", "claude"]), ["Claude"], "...naming the app to quit")
+            assertEqual(entries.first { $0.rule.name == "Old" }?.paths, [3, 4].flatMap { files([$0]).reversed() },
+                        "The old transcripts' row leaves out what that one offers, and only that, whichever rule comes first")
+        }
+        assertEqual(provider.scanEntries(ruleSet([oldRule])).entries.first?.rule.desc, "3 sessions. T.", "Without the archived sessions' rule it offers them too")
+
+        // 3. The clean. Past the scan, 2 is unarchived and 10 resumed; 17 has a transcript that won't move,
+        //    in a folder that can't be written to, after one that does.
+        /// Every file below a home with what it holds, its mode and its time, every folder with its mode
+        /// and every link with its target, but for the Trash and the log: putting files back must not
+        /// open a folder up.
+        func snapshot(_ home: String) -> [String: String] {
+            var found: [String: String] = [:]
+            guard let walk = fm.enumerator(atPath: home) else { return found }
+            for case let name as String in walk {
+                if [".Trash", ".cleandevmac"].contains(name) {
+                    walk.skipDescendants()
+                    continue
+                }
+                let path = home + "/" + name
+                var info = stat()
+                guard lstat(path, &info) == 0 else { continue }
+                switch info.st_mode & S_IFMT {
+                case S_IFDIR: found[name] = "folder \(String(info.st_mode & 0o7777, radix: 8))"
+                case S_IFLNK: found[name] = "link to \((try? fm.destinationOfSymbolicLink(atPath: path)) ?? "?")"
+                default: found[name] = "file \(String(info.st_mode & 0o7777, radix: 8)) \(info.st_mtimespec.tv_sec) \((try? String(contentsOfFile: path, encoding: .utf8)) ?? "?")"
+                }
+            }
+            return found
+        }
+        func trash(_ home: String) -> [String] { ((try? fm.contentsOfDirectory(atPath: home + "/.Trash")) ?? []).sorted() }
+        func log(_ home: String) -> String { (try? String(contentsOfFile: home + "/.cleandevmac/clean.log", encoding: .utf8)) ?? "" }
+        /// A way back the log gives, run as written: the first, or the one for a folder that was
+        /// dragged out of the Trash.
+        func undo(_ home: String, dragged: Bool = false) -> Int32 {
+            let (start, marker) = dragged ? ("  if that says", ", then: ") : ("  to undo", ", with Claude quit: ")
+            guard let line = log(home).components(separatedBy: "\n").last(where: { $0.hasPrefix(start) }),
+                  let command = line.range(of: marker).map({ String(line[$0.upperBound...]) }) else { return -1 }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", command]
+            process.environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
+            guard (try? process.run()) != nil else { return -1 }
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        for folder in [home, home + "/Library", app, claude] { mode(folder, 0o700) }
+        session(17); transcript(17)
+        let stuck = transcript(17, in: locked)
+        mode(locked, 0o500)
+        let rules = ruleSet([archivedRule])
+        let untouched = snapshot(home)
+        guard let row = provider.scanEntries(rules).entries.first else { return assertTrue(false, "The row is there to clean") }
+        assertEqual(row.rule.desc, "7 sessions. D.", "Seven at scan time")
+        assertEqual(snapshot(home), untouched, "A scan changes nothing")
+        let refusing = CleanDevMacProvider(environment: environment(home, moving: false)).performClean([row])
+        assertEqual(refusing.removedCount, 0, "Without an environment that says how, nothing moves")
+        assertEqual(snapshot(home), untouched, "...and every session is as it was")
+
+        session(2, archived: "false")
+        write(claude + "/sessions/88.json", #"{"pid":88,"sessionId":"\#(id(10))"}"#)
+        let before = snapshot(home)
+        var reported = 0
+        let receipt = provider.performClean([row]) { reported = $0 }
+        let moved = whole[0] + whole[2] + whole[4]
+        assertEqual(trash(home).count, 1, "One new folder in the Trash")
+        let folder = trash(home).first ?? ""
+        assertTrue(folder.range(of: #"^Archived Claude sessions 20\d{6}-\d{6}$"#, options: .regularExpression) != nil, "...named by the time: \(folder)")
+        for made in ["", "/.claude/projects"] {
+            assertEqual((try? fm.attributesOfItem(atPath: home + "/.Trash/" + folder + made))?[.posixPermissions] as? Int, 0o700, "...for this account alone")
+        }
+        assertEqual(receipt.sessionsFolder, folder, "...which the receipt names")
+        for path in moved {
+            assertTrue(!fm.fileExists(atPath: path) && fm.fileExists(atPath: home + "/.Trash/" + folder + path.dropFirst(home.count)),
+                       "Moved, at the path it had: \(path.dropFirst(home.count))")
+        }
+        assertEqual(try? String(contentsOfFile: home + "/.Trash/\(folder)/.claude/projects/-Users-me-blog/\(id(28))/subagents/agent-a.jsonl", encoding: .utf8),
+                    "agent 28", "...with what it held")
+        assertTrue(fm.fileExists(atPath: record(2)), "Unarchived since the scan: stays")
+        assertTrue(whole[3].allSatisfy { fm.fileExists(atPath: $0) }, "Resumed since the scan: stays, record and all")
+        assertTrue((files([17]) + stuck + [record(17)]).allSatisfy { fm.fileExists(atPath: $0) }, "One with a file that won't move stays whole")
+        assertEqual(snapshot(home), before.filter { file in !moved.contains { home + "/" + file.key == $0 || (home + "/" + file.key).hasPrefix($0 + "/") } },
+                    "Nothing else is touched")
+        assertEqual(receipt.removedCount, moved.count, "The receipt counts what moved")
+        assertEqual(receipt.freedKB, zip(row.paths, row.sizes).filter { moved.contains($0.0) }.reduce(0) { $0 + $1.1 }, "...and its size")
+        assertTrue(receipt.movedToTrash, "...says it went to the Trash")
+        assertEqual(receipt.problems.suffix(2), ["Kept 1 archived session with a file that would not move", "Left 2 archived sessions that changed since the scan"],
+                    "...and how many stayed, and why")
+        assertEqual(receipt.problems.count, 3, "...naming the file that wouldn't move")
+        assertEqual(reported, row.paths.count, "The progress ends on every path")
+        for line in ["  trashed: 4 of 7 sessions, in ~/.Trash/\(folder)\n", "  to undo, with Claude quit: cd ~/.Trash/\"\(folder)\" && pax -rwk -pe . ~\n",
+                     "\"Operation not permitted\", drag that folder from the Trash to your home folder in Finder, then: cd ~/\"\(folder)\" && pax -rwk -pe . ~\n",
+                     "  failed to trash: ~/.claude/projects/-locked/\(id(17))", "  kept: 1 with a file that would not move\n",
+                     "  left alone: 2 that changed since the scan\n"] {
+            assertTrue(log(home).contains(line), "The log says '\(line)'")
+        }
+        assertEqual(log(home).components(separatedBy: "trashed: ").count, 2, "...in one line for the lot")
+        assertEqual(undo(home), 0, "The command the log gives runs")
+        assertEqual(snapshot(home), before, "...and puts back exactly what was there, with no folder's mode changed")
+
+        // A file that will not come back either: Claude wrote a new one meanwhile.
+        try? fm.removeItem(atPath: home + "/.Trash")
+        var oneWay = environment(home)
+        let going = files([17])
+        oneWay.moveSessionFile = { path, destination in
+            guard going.contains(path) else { throw CocoaError(path.contains("/.Trash/") ? .fileWriteFileExists : .fileWriteNoPermission) }
+            try CleanDevMacEngine.move(path, to: destination)
+        }
+        let lost = CleanDevMacProvider(environment: oneWay).performClean([row])
+        assertEqual(lost.removedCount, 0, "Nothing went to the Trash whole")
+        for path in going {
+            assertTrue(!fm.fileExists(atPath: path) && lost.problems.contains("Could not put back ~\(path.dropFirst(home.count)): it is in the Trash"),
+                       "The receipt says which file is still in the Trash")
+            assertTrue(log(home).contains("  failed to put back: ~\(path.dropFirst(home.count)) ("), "...and so does the log")
+        }
+        assertEqual(lost.sessionsFolder, trash(home).first, "...and in which folder")
+        assertEqual(log(home).components(separatedBy: "trashed: ").count, 2, "...where no session went")
+        assertEqual(undo(home), 0, "...with the command that puts it back")
+        assertEqual(snapshot(home), before, "...which leaves everything as it was")
+
+        // A session that gained a transcript, or whose project folder now leads elsewhere, since the scan.
+        try? fm.removeItem(atPath: home + "/.Trash")
+        let gained = transcript(12, in: inBlog)
+        try? fm.moveItem(atPath: claude + "/projects/-odd\nname", toPath: root + "/outside/moved")
+        try? fm.createSymbolicLink(atPath: claude + "/projects/-odd\nname", withDestinationPath: root + "/outside/moved")
+        mode(locked, 0o700)
+        let later = provider.performClean([row])
+        assertEqual(later.removedCount, whole[2].count + 5, "8 and 17 moved...")
+        assertTrue((whole[4] + gained).allSatisfy { fm.fileExists(atPath: $0) }, "...12 stays whole, with its new transcript")
+        assertTrue((files([1, 15]) + [record(1), record(15), root + "/outside/moved/\(id(1)).jsonl"]).allSatisfy { fm.fileExists(atPath: $0) },
+                   "...and 1, which leads out of the home now, stays with the one that shares it")
+        assertEqual(later.problems, ["Left 5 archived sessions that changed since the scan"], "...as the receipt says")
+
+        // The row that empties the Trash ticked as well, further down: what was in it goes for good,
+        // what this clean moves there must not.
+        write(home + "/.Trash/old")
+        session(2)
+        let both = provider.scanEntries(ruleSet([archivedRule, trashRule])).entries.sorted { $0.id < $1.id }
+        assertEqual(both.map(\.rule.name), ["Archived", "Trash"], "The Trash's row comes after")
+        _ = provider.performClean(both)
+        assertTrue(!fm.fileExists(atPath: home + "/.Trash/old"), "With the Trash emptied in the same clean, what was in it is gone")
+        assertEqual(trash(home).count, 1, "...and the sessions are still there to restore")
+        assertTrue(fm.fileExists(atPath: home + "/.Trash/\(trash(home).first ?? "")" + record(2).dropFirst(home.count)), "...with their records")
+
+        // Nothing left to take: no folder in the Trash, and it says why.
+        try? fm.removeItem(atPath: home + "/.Trash")
+        let nothing = provider.performClean([CleanDevMacProvider.Entry(id: 0, rule: archivedRule, paths: [record(3)], sizes: [4])])
+        assertTrue(!fm.fileExists(atPath: home + "/.Trash"), "A session no longer offered: nothing moved, nothing made")
+        assertEqual(nothing.problems, ["Left 1 archived session that changed since the scan"], "...and the receipt says so")
+        assertTrue(!nothing.movedToTrash && nothing.sessionsFolder == nil && nothing.freedKB == 0, "...and claims nothing")
+
+        // 4. ~/.claude and a project folder as links into the home (a dotfiles folder), another project
+        //    folder and an account's records that go by two names. The files keep their real place.
+        let linkedHome = root + "/linked"
+        let store = linkedHome + "/dotfiles/claude"
+        write(store + "/settings.json")
+        try? fm.createDirectory(atPath: store + "/projects", withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: linkedHome + "/elsewhere", withIntermediateDirectories: true)
+        try? fm.createSymbolicLink(atPath: linkedHome + "/.claude", withDestinationPath: "dotfiles/claude")
+        try? fm.createSymbolicLink(atPath: store + "/projects/-b", withDestinationPath: linkedHome + "/elsewhere")
+        try? fm.createSymbolicLink(atPath: store + "/projects/-c", withDestinationPath: "./-a")
+        let linkedRecords = linkedHome + app.dropFirst(home.count) + "/claude-code-sessions"
+        session(1, in: linkedRecords + "/a/o")
+        try? fm.createSymbolicLink(atPath: linkedRecords + "/b", withDestinationPath: "a")
+        transcript(1, in: linkedHome + "/.claude/projects/-a")
+        transcript(1, in: linkedHome + "/.claude/projects/-b")
+        let linkedBefore = snapshot(linkedHome)
+        let linkedProvider = CleanDevMacProvider(environment: environment(linkedHome))
+        let linkedRow = linkedProvider.scanEntries(rules).entries
+        assertEqual(linkedRow.first?.rule.desc, "1 session. D.", "A record found by two names counts once")
+        let linked = linkedProvider.performClean(linkedRow)
+        assertEqual(linked.removedCount, 5, "A session behind links inside the home is moved whole")
+        assertTrue(fm.fileExists(atPath: linkedHome + "/.Trash/\(linked.sessionsFolder ?? "")/dotfiles/claude/projects/-a/\(id(1)).jsonl"), "...from its real place")
+        assertEqual(undo(linkedHome), 0, "...so that the command the log gives runs")
+        assertEqual(snapshot(linkedHome), linkedBefore, "...and puts everything back, links and all")
+
+        // 5. cdm's cases for what a scan can't see, what changes after it, and what won't move, each in
+        //    a home of its own.
+        struct Place {
+            let home: String
+            func org(_ account: String) -> String { home + "/Library/Application Support/Claude/claude-code-sessions/acct-\(account)/org-\(account)" }
+            func project(_ name: String) -> String { home + "/.claude/projects/-Users-me-\(name)" }
+        }
+        func place(_ name: String) -> Place {
+            let place = Place(home: root + "/" + name)
+            for folder in [place.org("a"), place.project("app"), place.project("blog"), place.home + "/.claude/sessions"] {
+                try? fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            }
+            return place
+        }
+        func scan(_ place: Place) -> CleanDevMacProvider.Entry? { CleanDevMacProvider(environment: environment(place.home)).scanEntries(rules).entries.first }
+        /// The sessions a row offers, by number.
+        func numbers(_ row: CleanDevMacProvider.Entry?) -> [Int] {
+            (row?.paths ?? []).filter(CleanDevMacEngine.isSessionRecord).compactMap { path in
+                path.range(of: "/local_").flatMap { Int(path[$0.upperBound...].prefix(8)) }.map { $0 - 9000 }
+            }.sorted()
+        }
+
+        // A transcript that isn't found has aged out, unless it is in a folder that can't be listed: without
+        // its record it would come back as a session of its own once it can. Claude Code names that folder
+        // after the one the session ran in: 1 ran in the blog, 4 on a disk, and 2 and 3 elsewhere.
+        let unseen = place("unseen")
+        session(1, #","originCwd":"/Users/me/blog""#, in: unseen.org("a")); transcript(1, in: unseen.project("blog"))
+        session(2, in: unseen.org("a")); transcript(2, in: unseen.project("app"))
+        session(3, in: unseen.org("a"))
+        session(4, #","originCwd":"/Volumes/ext.1/a b""#, in: unseen.org("a"))
+        assertEqual(numbers(scan(unseen)), [1, 2, 3, 4], "Every project folder can be read: all four are offered")
+        mode(unseen.project("blog"), 0o000)
+        assertEqual(numbers(scan(unseen)), [2, 3, 4], "One that can't be read: not the session that ran there")
+        mode(unseen.project("blog"), 0o700)
+        let disk = unseen.home + "/.claude/projects/-Volumes-ext-1-a-b"
+        try? fm.createSymbolicLink(atPath: disk, withDestinationPath: root + "/ejected/history")
+        assertEqual(numbers(scan(unseen)), [1, 2, 3], "One on a disk that isn't there now: nor that one")
+        try? fm.removeItem(atPath: disk)
+        try? fm.moveItem(atPath: unseen.home + "/.claude/projects", toPath: unseen.home + "/elsewhere")
+        assertEqual(numbers(scan(unseen)), [], "No project folders where Lightspot looks: nothing is offered")
+        try? fm.moveItem(atPath: unseen.home + "/elsewhere", toPath: unseen.home + "/.claude/projects")
+        // To another volume a move is a copy and a delete, and can stop half way. Here it is the Trash that
+        // is on another one, the system's.
+        try? fm.createSymbolicLink(atPath: unseen.home + "/.Trash", withDestinationPath: "/System/Library")
+        assertTrue(CleanDevMacEngine.volume(of: unseen.home + "/.Trash")?.mountPoint != CleanDevMacEngine.volume(of: unseen.home)?.mountPoint, "Premise: another volume")
+        assertEqual(numbers(scan(unseen)), [], "A Trash on another volume than the sessions: nothing is offered")
+
+        // Changed since the scan: 1 gained a transcript, which 2 shares; one archived since went on from 3;
+        // 4's is gone, as with a disk that was ejected; 8 and 9 were gone on with. All stay whole. 5 and 7
+        // have folders with accents, written each of the two ways, and only 5's record was saved again.
+        let grown = place("grown")
+        let accented = [5: grown.home + "/.claude/projects/-ti\u{1EBF}ng", 7: grown.home + "/.claude/projects/-cafe\u{301}"]
+        for n in [1, 2, 3, 4, 5, 7, 8, 9] {
+            session(n, n == 2 ? #","priorCliSessionIds":["\#(id(1))"]"# : "", in: grown.org("a"))
+            transcript(n, in: accented[n] ?? grown.project("app"))
+        }
+        let grownRow = scan(grown)
+        assertEqual(numbers(grownRow), [1, 2, 3, 4, 5, 7, 8, 9], "Eight at scan time")
+        transcript(1, in: grown.project("blog"))
+        session(6, #","priorCliSessionIds":["\#(id(3))"]"#, in: grown.org("a"))
+        try? fm.removeItem(atPath: files([4], in: grown.project("app"))[1])
+        write(files([8], in: grown.project("app"))[1], "more")
+        write(files([9], in: grown.project("app"))[0] + "/tool-result")
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: record(5, in: grown.org("a")))
+        let grownBefore = snapshot(grown.home)
+        let grownProvider = CleanDevMacProvider(environment: environment(grown.home))
+        let grownReceipt = grownProvider.performClean([grownRow].compactMap { $0 })
+        let left = snapshot(grown.home)
+        assertEqual(grownBefore.keys.filter { left[$0] == nil && grownBefore[$0]?.hasPrefix("file") == true }.sorted(),
+                    [5, 7].flatMap { n in [record(n, in: grown.org("a")), files([n], in: accented[n])[0] + "/subagents/agent-a.jsonl", files([n], in: accented[n])[1]] }
+                        .map { String($0.dropFirst(grown.home.count + 1)) }.sorted(), "Only those that nothing happened to are gone")
+        assertEqual(grownReceipt.problems, ["Left 6 archived sessions that changed since the scan"], "...and the receipt says how many stayed")
+        assertEqual(numbers(scan(grown)), [1, 2, 3, 4, 6, 8, 9], "The next scan offers those as they are now")
+
+        // A session goes whole, or stays whole. 2's second transcript is in a folder that can't be written
+        // to, and so are 7's and 3's record. 7 went on from 6 and from 5, which have nothing else in common.
+        let held = place("held")
+        for (n, account, prior) in [(1, "a", []), (2, "b", [12]), (3, "c", []), (4, "d", []), (5, "a", []), (6, "b", []), (7, "d", [6, 5, 17])] as [(Int, String, [Int])] {
+            session(n, #","priorCliSessionIds":[\#(prior.map { "\"\(id($0))\"" }.joined(separator: ","))]"#, in: held.org(account))
+            transcript(n, in: held.project("app"))
+        }
+        for n in [12, 17] { transcript(n, in: held.project("blog")) }
+        for folder in [held.project("blog"), held.org("c")] { mode(folder, 0o500) }
+        let heldProvider = CleanDevMacProvider(environment: environment(held.home))
+        let heldBefore = snapshot(held.home)
+        if let row = scan(held) {
+            _ = heldProvider.performClean([CleanDevMacProvider.Entry(id: row.id, rule: row.rule, paths: row.paths, sizes: row.sizes)])
+            assertEqual(snapshot(held.home), heldBefore, "A row that doesn't say when it was scanned: every transcript may be newer")
+        }
+        let heldReceipt = heldProvider.performClean([scan(held)].compactMap { $0 })
+        let heldAfter = snapshot(held.home)
+        assertEqual(heldBefore.keys.filter { heldAfter[$0] == nil && heldBefore[$0]?.hasPrefix("file") == true }.sorted(),
+                    [(1, "a"), (4, "d")].flatMap { n, account in [record(n, in: held.org(account)), files([n], in: held.project("app"))[0] + "/subagents/agent-a.jsonl", files([n], in: held.project("app"))[1]] }
+                        .map { String($0.dropFirst(held.home.count + 1)) }.sorted(), "Only sessions that could go whole are gone")
+        assertEqual(heldReceipt.problems.last, "Kept 5 archived sessions with a file that would not move",
+                    "...and one that another, stuck one went on from is kept with it")
+        assertEqual(heldReceipt.problems.filter { $0.hasPrefix("Could not trash ~/") }.count, 3, "...naming the three files")
+        // macOS lets only the app that put something in the Trash read it there. From any other one, the
+        // folder has to be dragged to the home folder first, where other accounts may look.
+        let dragged = held.home + "/" + (heldReceipt.sessionsFolder ?? "none")
+        try? fm.moveItem(atPath: held.home + "/.Trash/" + (heldReceipt.sessionsFolder ?? "none"), toPath: dragged)
+        let made = (fm.enumerator(atPath: dragged)?.compactMap { $0 as? String } ?? []).map { dragged + "/" + $0 }.filter { !$0.contains(id(1)) && !$0.contains(id(4)) && !$0.hasSuffix(".json") }
+        assertEqual(Set(([dragged] + made).map { (try? fm.attributesOfItem(atPath: $0))?[.posixPermissions] as? Int }), [0o700], "No other account can look into the folder")
+        assertEqual(undo(held.home, dragged: true), 0, "The command for a folder in the home folder runs")
+        try? fm.removeItem(atPath: dragged)
+        assertEqual(snapshot(held.home), heldBefore, "...and puts back exactly what was there")
+        // With only those that can't go left.
+        session(1, archived: "false", in: held.org("a")); session(4, archived: "false", in: held.org("d"))
+        let stuckBefore = snapshot(held.home)
+        let none = heldProvider.performClean([scan(held)].compactMap { $0 })
+        assertEqual(snapshot(held.home), stuckBefore, "When no session can go, none has changed")
+        assertEqual(trash(held.home), [], "...the Trash has no empty folder")
+        assertTrue(fm.fileExists(atPath: held.home + "/.Trash"), "...and is still there itself")
+        assertTrue(none.sessionsFolder == nil && !none.movedToTrash && none.removedCount == 0, "...and there is nothing to undo")
+        // Nor does a file come back over one that took its place.
+        let second = files([2], in: held.project("app"))[1]
+        var replacing = environment(held.home)
+        replacing.moveSessionFile = { path, destination in
+            try CleanDevMacEngine.move(path, to: destination)
+            if path == second { try Data("new".utf8).write(to: URL(fileURLWithPath: path)) }
+        }
+        let replaced = CleanDevMacProvider(environment: replacing).performClean([scan(held)].compactMap { $0 })
+        assertTrue(replaced.problems.contains("Could not put back ~\(second.dropFirst(held.home.count)): it is in the Trash"), "What can't come back is named")
+        assertEqual(try? String(contentsOfFile: held.home + "/.Trash/\(replaced.sessionsFolder ?? "")" + second.dropFirst(held.home.count), encoding: .utf8), "transcript 2", "...and still in the Trash")
+        assertEqual(undo(held.home), 0, "The way back runs")
+        assertEqual(try? String(contentsOfFile: second, encoding: .utf8), "new", "...and leaves the new transcript alone")
+        for folder in [held.project("blog"), held.org("c")] { mode(folder, 0o700) }
+
+        print("✅ CleanDevMac archived Claude sessions passed all tests!\n")
     }
 
     // MARK: - Test 38: Installers for setup-zsh, MacStats and setup-zsh's dev tools menu

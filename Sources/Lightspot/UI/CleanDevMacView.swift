@@ -343,8 +343,8 @@ struct CleanDevMacView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.yellow.opacity(0.85))
                     Text(model.runningApps.count == 1
-                         ? "Still running: \(model.runningApps[0]). Quit it first so it doesn't rewrite the caches you're about to delete, then reopen it after the clean."
-                         : "Still running: \(model.runningApps.joined(separator: ", ")). Quit them first so they don't rewrite the caches you're about to delete, then reopen them after the clean.")
+                         ? "Still running: \(model.runningApps[0]). Quit it first so it doesn't write back what you're about to clean, then reopen it after the clean."
+                         : "Still running: \(model.runningApps.joined(separator: ", ")). Quit them first so they don't write back what you're about to clean, then reopen them after the clean.")
                         .foregroundColor(.white.opacity(0.75))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -408,6 +408,13 @@ struct CleanDevMacView: View {
                 Text("Items moved to the Trash can be restored from there.")
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.6))
+            }
+
+            if let folder = receipt?.sessionsFolder {
+                Text("The Claude sessions are there in one folder, “\(folder)”. The log has the command that puts them back.")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.6))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let problems = receipt?.problems, !problems.isEmpty {
