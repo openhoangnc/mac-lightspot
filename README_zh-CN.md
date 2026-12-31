@@ -266,12 +266,12 @@ curl -fsSL https://raw.githubusercontent.com/openhoangnc/mac-lightspot/main/inst
 `./build.sh` 会以完整的链接时优化（LTO）编译每个架构，并去掉本地符号名（保留在 `build/Lightspot.app.dSYM` 中）：1.4.0 的通用二进制文件为 5.1 MB，比 1.3.9 的 8.8 MB 小 42%；仅 Apple 芯片版本为 2.2 MB（Intel 版本为 2.9 MB）。
 
 ### 4. 测试与验证
-Lightspot没有XCTest目标。`scripts/` 下有三个独立脚本，会随源码一起即时编译，并需在仓库根目录下运行：逻辑与引擎测试运行器（85个测试块）、实时系统验证器（15个部分，在开发者的 Mac（macOS 27.2）上共210项检查；例如没有zsh历史记录、未安装VS Code或无法访问GitHub时，部分检查会被跳过），以及一项检查：它在屏幕外创建真实的 Mac Tweaks 和 Clean Dev Mac 窗口，使用只读扫描，让 Mac Tweaks 的每个部分经历重新扫描和部分切换，并让两个窗口经历各自的按键：
+Lightspot没有XCTest目标。`scripts/` 下有三个独立脚本，会随源码一起即时编译，并需在仓库根目录下运行：逻辑与引擎测试运行器（86个测试块）、实时系统验证器（15个部分，在开发者的 Mac（macOS 27.2）上共210项检查；例如没有zsh历史记录、未安装VS Code或无法访问GitHub时，部分检查会被跳过），以及一项检查：它在屏幕外创建真实的 Mac Tweaks 和 Clean Dev Mac 窗口，使用只读扫描，让 Mac Tweaks 的每个部分经历重新扫描和部分切换，并让两个窗口经历各自的按键：
 ```bash
-# 核心逻辑与引擎测试 (84个测试块)
+# 核心逻辑与引擎测试 (86个测试块)
 swiftc -o /tmp/test_engine scripts/test_engine.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift Sources/Lightspot/System/AutoStartManager.swift Sources/Lightspot/System/SpotlightManager.swift Sources/Lightspot/System/FirstRunManager.swift Sources/Lightspot/System/UpdateManager.swift Sources/Lightspot/System/SingleInstanceGuard.swift Sources/Lightspot/System/LegacyNetworkStores.swift Sources/Lightspot/System/HotkeyManager.swift Sources/Lightspot/System/SystemShortcutConflicts.swift && /tmp/test_engine
 
-# 实时系统检查 (15个部分，macOS 27.2 上共206项检查)
+# 实时系统检查 (15个部分，macOS 27.2 上共210项检查)
 swiftc -o /tmp/deep_verify scripts/deep_verify.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift && /tmp/deep_verify
 
 # 在屏幕外检查 Mac Tweaks 和 Clean Dev Mac 窗口 (约一分钟)

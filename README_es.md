@@ -266,12 +266,12 @@ curl -fsSL https://raw.githubusercontent.com/openhoangnc/mac-lightspot/main/inst
 `./build.sh` compila cada arquitectura con optimización completa en tiempo de enlace (LTO) y elimina los nombres de los símbolos locales, que guarda en `build/Lightspot.app.dSYM`: el binario universal de 1.4.0 ocupa 5,1 MB, un 42 % menos que los 8,8 MB de 1.3.9, y 2,2 MB solo para Apple silicon (2,9 MB para Intel).
 
 ### 4. Pruebas y Verificación
-Lightspot no tiene un target de XCTest. Tres scripts independientes en `scripts/` se compilan al vuelo junto con las fuentes y se ejecutan desde la raíz del repositorio: un ejecutor de pruebas de lógica y motor (85 bloques de pruebas), un verificador del sistema en vivo (15 secciones, 210 comprobaciones en el Mac del desarrollador con macOS 27.2; algunas se omiten si, por ejemplo, no hay historial de zsh o VS Code instalado, o no se puede acceder a GitHub) y una comprobación que crea fuera de pantalla las ventanas reales de Mac Tweaks y Clean Dev Mac con escaneos de solo lectura, lleva cada sección de Mac Tweaks por reescaneos y cambios de sección, y las dos ventanas por sus teclas:
+Lightspot no tiene un target de XCTest. Tres scripts independientes en `scripts/` se compilan al vuelo junto con las fuentes y se ejecutan desde la raíz del repositorio: un ejecutor de pruebas de lógica y motor (86 bloques de pruebas), un verificador del sistema en vivo (15 secciones, 210 comprobaciones en el Mac del desarrollador con macOS 27.2; algunas se omiten si, por ejemplo, no hay historial de zsh o VS Code instalado, o no se puede acceder a GitHub) y una comprobación que crea fuera de pantalla las ventanas reales de Mac Tweaks y Clean Dev Mac con escaneos de solo lectura, lleva cada sección de Mac Tweaks por reescaneos y cambios de sección, y las dos ventanas por sus teclas:
 ```bash
-# Pruebas de lógica central y motor (84 bloques de pruebas)
+# Pruebas de lógica central y motor (86 bloques de pruebas)
 swiftc -o /tmp/test_engine scripts/test_engine.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift Sources/Lightspot/System/AutoStartManager.swift Sources/Lightspot/System/SpotlightManager.swift Sources/Lightspot/System/FirstRunManager.swift Sources/Lightspot/System/UpdateManager.swift Sources/Lightspot/System/SingleInstanceGuard.swift Sources/Lightspot/System/LegacyNetworkStores.swift Sources/Lightspot/System/HotkeyManager.swift Sources/Lightspot/System/SystemShortcutConflicts.swift && /tmp/test_engine
 
-# Comprobaciones del sistema en vivo (15 secciones, 206 comprobaciones en macOS 27.2)
+# Comprobaciones del sistema en vivo (15 secciones, 210 comprobaciones en macOS 27.2)
 swiftc -o /tmp/deep_verify scripts/deep_verify.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift && /tmp/deep_verify
 
 # Las ventanas de Mac Tweaks y Clean Dev Mac, fuera de pantalla (cerca de un minuto)

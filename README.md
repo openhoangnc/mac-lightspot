@@ -266,12 +266,12 @@ curl -fsSL https://raw.githubusercontent.com/openhoangnc/mac-lightspot/main/inst
 `./build.sh` compiles each architecture with full link-time optimisation (LTO) and strips the local symbol names, which it keeps in `build/Lightspot.app.dSYM`: the 1.4.0 universal binary is 5.1 MB, 42% smaller than 1.3.9's 8.8 MB, and 2.2 MB for Apple silicon alone (2.9 MB for Intel).
 
 ### 4. Tests & Verification
-Lightspot has no XCTest target. Three standalone scripts under `scripts/` are compiled ad hoc against the sources, and are run from the repository root: a logic and engine test runner (85 test blocks), a live-system verifier (15 sections, 210 checks on the developer's Mac with macOS 27.2; a few are skipped if, for example, there is no zsh history or VS Code installation, or GitHub cannot be reached), and a window check that builds the real Mac Tweaks and Clean Dev Mac windows offscreen on read-only scans and drives every Mac Tweaks section through rescans and section switches, and both windows through their keys:
+Lightspot has no XCTest target. Three standalone scripts under `scripts/` are compiled ad hoc against the sources, and are run from the repository root: a logic and engine test runner (86 test blocks), a live-system verifier (15 sections, 210 checks on the developer's Mac with macOS 27.2; a few are skipped if, for example, there is no zsh history or VS Code installation, or GitHub cannot be reached), and a window check that builds the real Mac Tweaks and Clean Dev Mac windows offscreen on read-only scans and drives every Mac Tweaks section through rescans and section switches, and both windows through their keys:
 ```bash
-# Core logic & engine tests (84 test blocks)
+# Core logic & engine tests (86 test blocks)
 swiftc -o /tmp/test_engine scripts/test_engine.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift Sources/Lightspot/System/AutoStartManager.swift Sources/Lightspot/System/SpotlightManager.swift Sources/Lightspot/System/FirstRunManager.swift Sources/Lightspot/System/UpdateManager.swift Sources/Lightspot/System/SingleInstanceGuard.swift Sources/Lightspot/System/LegacyNetworkStores.swift Sources/Lightspot/System/HotkeyManager.swift Sources/Lightspot/System/SystemShortcutConflicts.swift && /tmp/test_engine
 
-# Live system checks (15 sections, 206 checks on macOS 27.2)
+# Live system checks (15 sections, 210 checks on macOS 27.2)
 swiftc -o /tmp/deep_verify scripts/deep_verify.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift && /tmp/deep_verify
 
 # The Mac Tweaks and Clean Dev Mac windows, offscreen (about a minute)

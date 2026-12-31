@@ -266,12 +266,12 @@ curl -fsSL https://raw.githubusercontent.com/openhoangnc/mac-lightspot/main/inst
 `./build.sh` は各アーキテクチャを完全なリンク時最適化（LTO）でコンパイルし、ローカルシンボルの名前を取り除きます（名前は `build/Lightspot.app.dSYM` に残します）。1.4.0のユニバーサルバイナリは5.1 MBで、1.3.9の8.8 MBより42%小さく、Appleシリコン用だけなら2.2 MB（Intel用は2.9 MB）です。
 
 ### 4. テストと検証
-LightspotにはXCTestターゲットはありません。`scripts/` 配下の3つの独立したスクリプトをソースとともにその場でコンパイルし、リポジトリのルートから実行します：ロジックとエンジンのテストランナー（85のテストブロック）、ライブシステム検証ツール（15セクション、開発者のMac（macOS 27.2）で210チェック。zshの履歴やVS Codeがない場合や、GitHubに接続できない場合などは一部がスキップされます）、そして本物のMac TweaksとClean Dev Macのウインドウを読み取り専用のスキャンで画面外に作り、Mac Tweaksの各セクションを再スキャンとセクション切り替えに、両方のウインドウをキー操作に通すチェックです：
+LightspotにはXCTestターゲットはありません。`scripts/` 配下の3つの独立したスクリプトをソースとともにその場でコンパイルし、リポジトリのルートから実行します：ロジックとエンジンのテストランナー（86のテストブロック）、ライブシステム検証ツール（15セクション、開発者のMac（macOS 27.2）で210チェック。zshの履歴やVS Codeがない場合や、GitHubに接続できない場合などは一部がスキップされます）、そして本物のMac TweaksとClean Dev Macのウインドウを読み取り専用のスキャンで画面外に作り、Mac Tweaksの各セクションを再スキャンとセクション切り替えに、両方のウインドウをキー操作に通すチェックです：
 ```bash
-# コアロジックとエンジンのテスト (84のテストブロック)
+# コアロジックとエンジンのテスト (86のテストブロック)
 swiftc -o /tmp/test_engine scripts/test_engine.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift Sources/Lightspot/System/AutoStartManager.swift Sources/Lightspot/System/SpotlightManager.swift Sources/Lightspot/System/FirstRunManager.swift Sources/Lightspot/System/UpdateManager.swift Sources/Lightspot/System/SingleInstanceGuard.swift Sources/Lightspot/System/LegacyNetworkStores.swift Sources/Lightspot/System/HotkeyManager.swift Sources/Lightspot/System/SystemShortcutConflicts.swift && /tmp/test_engine
 
-# ライブシステムチェック (15セクション、macOS 27.2で206チェック)
+# ライブシステムチェック (15セクション、macOS 27.2で210チェック)
 swiftc -o /tmp/deep_verify scripts/deep_verify.swift Sources/Lightspot/Core/*.swift Sources/Lightspot/System/TerminalLauncher.swift && /tmp/deep_verify
 
 # Mac TweaksとClean Dev Macのウインドウを画面外で確認 (約1分)
