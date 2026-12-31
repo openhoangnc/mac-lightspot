@@ -8,7 +8,7 @@ import Darwin
 // only what each repo's own git says it ignores — a matching name is not evidence, a
 // `.gitignore` entry is. Everything is grouped per repo (or per group root), and every
 // item keeps its own method: regenerable directories are deleted, any other ignored file
-// goes to the Trash, and `.env*` files are never offered.
+// goes to the Trash, and `.env*` files and `.claude/settings.local.json` are never offered.
 
 enum CleanDevMacProjects {
 
@@ -27,6 +27,7 @@ enum CleanDevMacProjects {
 
     /// cdm's ignored listing for one repo: every path that is both ignored and untracked,
     /// a wholly ignored folder collapsed to one entry. Absolute, without a trailing slash.
+    /// A `.claude` that holds local settings comes with its content (`claudeContent`).
     /// Empty when git fails, so a repo it cannot read proves nothing.
     static func ignoredEntries(repo: String, git: String) -> [String] {
         let process = Process()
@@ -51,11 +52,26 @@ enum CleanDevMacProjects {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return [] }
-        return data.split(separator: 0).compactMap { bytes in
+        return data.split(separator: 0).flatMap { bytes -> [String] in
             var relative = String(decoding: bytes, as: UTF8.self)
             if relative.hasSuffix("/") { relative.removeLast() }
-            return relative.isEmpty ? nil : repo + "/" + relative
+            guard !relative.isEmpty else { return [] }
+            let path = repo + "/" + relative
+            return [path] + claudeContent(path)
         }
+    }
+
+    /// What is in an ignored `.claude` that holds a `settings.local.json`; nothing for any
+    /// other path. git lists a folder ignored by name alone, so without this `withoutKept`
+    /// could not keep the settings and still offer the rest. A linked `.claude` leads to files
+    /// that are not this repo's: only the settings are named, which keeps the link too.
+    private static func claudeContent(_ path: String) -> [String] {
+        let fm = FileManager.default
+        let settings = path + "/settings.local.json"
+        guard path.hasSuffix("/.claude"), fm.fileExists(atPath: settings) else { return [] }
+        if (try? fm.destinationOfSymbolicLink(atPath: path)) != nil { return [settings] }
+        let content = ((try? fm.contentsOfDirectory(atPath: path)) ?? []).map { path + "/" + $0 }
+        return [settings] + content.filter { $0 != settings && fm.fileExists(atPath: $0) }
     }
 
     // MARK: The walk
@@ -149,12 +165,37 @@ enum CleanDevMacProjects {
         a.utf8.lexicographicallyPrecedes(b.utf8)
     }
 
-    /// What gets offered, from the walk and each listed repo's ignored entries:
+    /// Secrets and one person's local settings, which nothing regenerates: a `.env*` entry,
+    /// or the `.claude/settings.local.json` Claude Code keeps a repo's permissions in.
+    static func isKept(_ path: String) -> Bool {
+        (path as NSString).lastPathComponent.hasPrefix(".env") || path.hasSuffix("/.claude/settings.local.json")
+    }
+
+    /// cdm's filter between git's listing and both offers: the ignored entries without the
+    /// kept ones and without every folder above one. git lists a folder whose whole content is
+    /// ignored beside what is in it (`pkg/`, `pkg/.env`), so a check on the name alone would
+    /// still take the file with its folder; the rest of that folder is listed entry by entry.
+    /// Another folder ignored by name is one entry, and what it holds is not seen.
+    static func withoutKept(_ ignored: [String: [String]]) -> [String: [String]] {
+        var kept = Set<String>()
+        for path in ignored.values.joined() where isKept(path) {
+            var folder = path
+            while folder.count > 1, kept.insert(folder).inserted {
+                folder = (folder as NSString).deletingLastPathComponent
+            }
+        }
+        return ignored.mapValues { $0.filter { !kept.contains($0) } }
+    }
+
+    /// What gets offered, from the walk and each listed repo's ignored entries, less the
+    /// `.env*` entries, the `.claude/settings.local.json` files and the folders above them
+    /// (`withoutKept`, applied before both offers: a `build/` listed only for the settings
+    /// in it is not proven ignored, and would be deleted for good):
     ///
     /// - a nominated directory, when it or an ancestor below its own repo root is ignored
     ///   (the walk stops at the root: an outer repo ignoring a nested checkout says nothing
     ///   about what that checkout tracks);
-    /// - with a `gitignore` category, every other ignored entry except `.env*`;
+    /// - with a `gitignore` category, every other ignored entry;
     /// - never a path holding another repo (Lightspot's addition: an outer repo that ignores
     ///   a whole nested checkout would otherwise offer it), nor one the safety gate refuses;
     /// - an item inside another kept item is dropped, and a repo under a group root is
@@ -162,6 +203,7 @@ enum CleanDevMacProjects {
     static func items(_ walk: Walk, ignored: [String: [String]], listed: [String],
                       rules: CleanDevMacProjectRules, home: String, physicalHome: String) -> [Item] {
         let repos = sortedRepos(walk.repos)
+        let ignored = withoutKept(ignored)
         let ignoredPaths = Set(ignored.values.joined())
         var items: [Item] = []
 
@@ -181,8 +223,6 @@ enum CleanDevMacProjects {
             for repo in listed {
                 for path in ignored[repo] ?? [] {
                     let name = (path as NSString).lastPathComponent
-                    // Secrets and machine-local config nothing regenerates (cdm's rule).
-                    guard !name.hasPrefix(".env") else { continue }
                     items.append(Item(key: repo, method: rules.method(forName: name) ?? gitignoreMethod, path: path))
                 }
             }

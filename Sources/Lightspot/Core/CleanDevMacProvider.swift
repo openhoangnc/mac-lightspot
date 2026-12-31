@@ -594,7 +594,7 @@ final class CleanDevMacProvider: @unchecked Sendable {
                 kind: .project,
                 icon: "📁",
                 name: shown,
-                desc: "Project junk in \(shown): \(project.summary). Everything here is git-ignored: regenerable build/dependency dirs are deleted; other ignored items (e.g. local config, logs) go to the Trash (recoverable); .env* files are always left alone.",
+                desc: "Project junk in \(shown): \(project.summary). Everything here is git-ignored: regenerable build/dependency dirs are deleted; other ignored items (e.g. local config, logs) go to the Trash (recoverable); .env* files and .claude/settings.local.json are always left alone.",
                 method: .rm,
                 isDefault: false,
                 patterns: [],

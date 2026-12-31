@@ -454,7 +454,10 @@ struct DeepVerifier {
                 print("Repo scan: \(repoScan.repoCount) repos, \(repoScan.projects.count) with junk (\(offered.count) items) in \(String(format: "%.1f", Date().timeIntervalSince(repoStarted))) s")
                 check("Every repo item passes cdm's safety gate",
                       offered.allSatisfy { CleanDevMacEngine.isSafeTarget($0, home: cdmHome, physicalHome: physicalHome) })
-                check("No .env* file is offered", offered.allSatisfy { !($0 as NSString).lastPathComponent.hasPrefix(".env") })
+                check("No .env* file or .claude/settings.local.json is offered, nor a .claude holding one", offered.allSatisfy { path in
+                    !CleanDevMacProjects.isKept(path)
+                        && !(path.hasSuffix("/.claude") && FileManager.default.fileExists(atPath: path + "/settings.local.json"))
+                })
                 let skipped = CleanDevMacProjects.skippedFolders(home: cdmHome)
                 check("Nothing under Library or a protected folder is offered",
                       offered.allSatisfy { path in !skipped.contains { path == $0 || path.hasPrefix($0 + "/") } })

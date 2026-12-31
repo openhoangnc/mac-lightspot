@@ -6092,6 +6092,54 @@ struct TestRunner {
         assertEqual(Set(envRow?.paths ?? []), [env + "/debug.log", env + "/secret.conf"], "...while the rest of what git ignores is")
         assertEqual(Set(envRow?.methods ?? []), [.trash], "...and goes to the Trash")
 
+        // cdm's .claude/settings.local.json exception (its tests/test_claude_settings.sh). git
+        // lists a folder whose whole content is ignored beside what is in it, and a folder
+        // ignored by name alone, so each case pins a repo's whole offer, not the file's path.
+        let local = ".claude/settings.local.json"
+        let settingsRepos = home + "/settings"
+        func settingsRepo(_ name: String, ignoring: [String], holding files: [String]) {
+            repo(settingsRepos + "/" + name, ignoring: ignoring)
+            for path in files { file(settingsRepos + "/\(name)/" + path) }
+        }
+        settingsRepo("alone", ignoring: ["**/" + local, "*.log"], holding: [local, "debug.log"])
+        settingsRepo("shared", ignoring: ["**/" + local, "*.log"], holding: [local, ".claude/settings.json", "debug.log"])
+        settingsRepo("sub", ignoring: ["**/" + local, "*.log"], holding: ["pkg/" + local, "pkg/debug.log"])
+        settingsRepo("whole", ignoring: [".claude/"], holding: [local, ".claude/worktrees/w/f", ".claude/.hidden/f"])
+        settingsRepo("wholesub", ignoring: [".claude/", "*.log"], holding: ["pkg/" + local, "pkg/.claude/plans/p.md", "pkg/debug.log"])
+        settingsRepo("without", ignoring: [".claude/"], holding: [".claude/worktrees/w/f"])
+        file(home + "/dotfiles/claude/settings.local.json")     // a linked .claude, kept in no repo
+        file(home + "/dotfiles/claude/agent.md")
+        settingsRepo("linked", ignoring: [".claude", "*.log"], holding: ["debug.log"])
+        try? fm.createSymbolicLink(atPath: settingsRepos + "/linked/.claude", withDestinationPath: home + "/dotfiles/claude")
+        settingsRepo("named", ignoring: ["**/" + local, "node_modules/"], holding: ["build/" + local, "node_modules/m.js"])
+        settingsRepo("other", ignoring: ["settings.local.json"], holding: ["conf/settings.local.json", "conf/kept.txt"])
+        settingsRepo("envsub", ignoring: [".env", "*.log"], holding: ["pkg/.env", "pkg/debug.log"])
+        var settingsRules = rules(dirs: ["node_modules", "build"], gitignore: true)
+        settingsRules.prune = [".claude"]
+        let settingsOffer = offered(settingsRules).filter { $0.key.hasPrefix(settingsRepos + "/") }
+        let taken = settingsOffer.flatMap(\.paths).filter { path in
+            path.hasSuffix("/" + local)
+                || !CleanDevMacEngine.output(of: "/usr/bin/find", ["-L", path, "-path", "*/" + local], timeout: 60).isEmpty
+        }
+        assertEqual(taken, [], "Nothing offered is, or holds, a .claude/settings.local.json")
+        for (name, expected, message) in [
+            ("alone", ["debug.log"], "Alone in .claude: the folder is not offered either"),
+            ("shared", ["debug.log"], "Beside a shared settings.json: not offered"),
+            ("sub", ["pkg/debug.log"], "In a subfolder: no folder above it is offered"),
+            ("whole", [".claude/.hidden", ".claude/worktrees"], ".claude ignored whole: the rest of it is offered, not the folder"),
+            ("wholesub", ["pkg/.claude/plans", "pkg/debug.log"], "...and no folder above it"),
+            ("without", [".claude"], ".claude without local settings is offered as before"),
+            ("linked", ["debug.log"], "A linked .claude: neither the link nor what it leads to"),
+            ("named", ["node_modules"], "A build/ listed only for the settings in it is not deleted"),
+            ("other", ["conf/settings.local.json"], "A settings.local.json outside .claude is offered"),
+            ("envsub", ["pkg/debug.log"], "A folder listed only because of its .env is not offered"),
+        ] {
+            let root = settingsRepos + "/" + name
+            assertEqual(settingsOffer.first { $0.key == root }?.paths.map { String($0.dropFirst(root.count + 1)) }, expected, message)
+        }
+        try? fm.removeItem(atPath: settingsRepos)
+        try? fm.removeItem(atPath: home + "/dotfiles")
+
         // 4. Lightspot's guards.
         assertTrue(!paths(gitignored).contains(e + "/inner"), "An outer repo ignoring a whole nested checkout cannot offer it")
         let mixed = offered(rules(dirs: ["node_modules"], gitignore: true)).first { $0.key == e }

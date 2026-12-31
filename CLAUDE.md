@@ -515,7 +515,14 @@ cleans and prints a receipt.
   directories named in the `project` categories; each repo's own
   `git ls-files --others --ignored --exclude-standard --directory` then proves a nominee
   ignored (it or an ancestor below its own repo root), and with a `gitignore` category every
-  other ignored entry is offered too, except `.env*`. Rows are per repo, or per `scan.groups`
+  other ignored entry is offered too. Before either offer, `withoutKept` drops `.env*` entries,
+  `.claude/settings.local.json` (Claude Code's local permissions for the repo) and every folder
+  above one: git lists a folder whose whole content is ignored beside what is in it, so a check
+  on the name alone would take the file with its folder, and a `build/` listed only for the
+  settings in it would be deleted with `rm`. A `.claude/` ignored by name is listed alone, so
+  `claudeContent` names what is in it when it holds that file, and the rest is offered entry by
+  entry; when that `.claude` is a symlink, neither it nor what it leads to is offered. Any other
+  folder ignored by name is one entry, and a `.env` inside it is not seen, as in cdm. Rows are per repo, or per `scan.groups`
   root; each path keeps its method (regenerable folders `rm`, other ignored files `trash`),
   which is why `Entry.methods` exists. Two guards are Lightspot's own: the walk never enters
   `~/Library` or cdm's protected folders (cdm's gate refuses every path there anyway, and
@@ -1551,7 +1558,8 @@ RemoveMacAI's `BackgroundItems.swift` (MIT): its folders, its verdicts and its l
    `~/.Trash`, whatever path its rule names, and before anything else is cleaned; a symlink
    is removed, never followed, by every
    method. The repo scan adds its own: nothing is offered unless the repo's git lists it as
-   ignored and untracked, `.env*` never, and nothing that holds a repo the walk found
+   ignored and untracked, `.env*` and `.claude/settings.local.json` never, nor a folder git
+   lists beside one, and nothing that holds a repo the walk found
    (worktrees and clones under pruned names are offered on purpose, see the repo scan above). Nothing is
    deleted without the itemized plan and a second `↵`. Treat a change to
    any of this as high-risk, and give it a test that fails without it: `test_engine` covers
